@@ -19,6 +19,8 @@ curl -fsSL https://ollama.com/install.sh | sh
 ollama serve
 ```
 
+설치 로그에 `requires zstd for extraction`이 나오면 `sudo apt-get install -y zstd`로 압축 도구를 설치하고 Ollama 설치 명령을 다시 실행한다. Yarn 저장소 서명 오류 때문에 전체 APT 갱신이 실패한 경우, 이 Debian 컨테이너에서는 `sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/debian.sources -o Dir::Etc::sourceparts=-`로 Debian 목록을 갱신한다.
+
 두 번째 터미널에서 모델을 받고 한 번 실행해 준비한다.
 
 ```bash
@@ -28,6 +30,7 @@ ollama run qwen2.5:3b "시연 준비 확인이라고 답해줘."
 ```
 
 Codespace를 다시 열었을 때 Ollama가 꺼져 있으면 첫 터미널에서 `ollama serve`만 다시 실행한다. 첫 응답을 기다리느라 시연이 끊기지 않도록 모델을 미리 불러온다. CPU에서 응답이 길어지면 앱을 시작할 때 `SMA_OLLAMA_TIMEOUT=180 .venv/bin/python app.py`로 대기 시간을 늘릴 수 있다.
+모델에 한 번 질문한 뒤 `ollama ps`의 `PROCESSOR` 열로 CPU 또는 GPU를 확인한다. 앱의 **처리 기록**에는 Ollama와 지도·캘린더 조회에 걸린 시간이 표시된다.
 
 ## 시연 당일
 

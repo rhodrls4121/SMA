@@ -50,14 +50,17 @@ def lookup_route(draft: Draft, settings: Settings) -> Route | None:
     if not settings.maps_key:
         raise UserError("Google Maps API 키가 없어요. 지도를 확인한 뒤 '소요 45'처럼 직접 입력할 수 있어요.")
 
-    target = draft.times()[0] - timedelta(minutes=draft.arrival_buffer)
+    target = draft.start_at() - timedelta(minutes=draft.arrival_buffer)
     body = {
         "origin": {"address": draft.origin}, "destination": {"address": draft.destination},
         "travelMode": draft.travel, "regionCode": "KR", "languageCode": "ko",
     }
     fields = "routes.duration"
     if draft.travel == "TRANSIT":
-        body["arrivalTime"] = google_time(target)
+        if draft.basis == "departure":
+            body["departureTime"] = google_time(draft.start_at())
+        else:
+            body["arrivalTime"] = google_time(target)
         fields += ",routes.legs.steps.staticDuration,routes.legs.steps.transitDetails.stopDetails.departureTime"
     if draft.travel == "DRIVE":
         body["routingPreference"] = "TRAFFIC_UNAWARE"
@@ -90,7 +93,8 @@ def lookup_route(draft: Draft, settings: Settings) -> Route | None:
         if draft.travel == "DRIVE":
             source += " · 실시간 교통 미포함"
         if draft.travel == "TRANSIT" and departure is None:
-            source += " · 도착 목표에서 소요시간을 뺀 출발 추정"
+            source += (" · 요청 출발 시각 기준" if draft.basis == "departure"
+                       else " · 도착 목표에서 소요시간을 뺀 출발 추정")
         return Route(minutes, source, departure, link)
     except (requests.RequestException, KeyError, ValueError, IndexError, TypeError):
         raise UserError(ROUTE_FAILURE) from None

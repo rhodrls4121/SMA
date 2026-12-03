@@ -1,10 +1,11 @@
 from html import escape
+import re
 
 import gradio as gr
 
 from sma.agent import SAMPLE_REQUEST, SAMPLE_ROUTE, create_workflow
 from sma.config import Settings
-from sma.domain import MODE_NAMES
+from sma.domain import MODE_NAMES, WEEKDAYS
 
 CSS = """
 .gradio-container { max-width: 1260px !important; }
@@ -15,6 +16,10 @@ CSS = """
 """
 
 
+def plain_markdown(value: str) -> str:
+    return re.sub(r"([\\`*_\[\]()!#>|])", r"\\\1", escape(value))
+
+
 def build_app(settings: Settings):
     workflow = create_workflow(settings)
     calendar_name = "Google Calendar"
@@ -22,14 +27,14 @@ def build_app(settings: Settings):
     agent_name = f"Ollama · {settings.model}"
 
     with gr.Blocks(title="SMA 일정관리", analytics_enabled=False) as app:
-        gr.Markdown("# SMA 일정관리\n일정을 입력하고, 준비·출발·알림 시간을 확인하세요.", elem_id="masthead")
+        gr.Markdown("# SMA 일정관리\n할 일이나 일정을 말하면 계획을 함께 정리해요.", elem_id="masthead")
         gr.Markdown(f"**{escape(agent_name)}**  ·  {calendar_name}  ·  {maps_name}  ·  한국 시간",
                     elem_id="providers")
         session = gr.State({})
         with gr.Row(equal_height=False):
             with gr.Column(scale=5, min_width=330):
-                chat = gr.Chatbot(label="일정 대화", height=380, buttons=[])
-                message = gr.Textbox(label="일정 또는 답변", placeholder="내일 오후 2시에 팀 발표가 있어", max_lines=4)
+                chat = gr.Chatbot(label="일정 대화", height=380, buttons=[], render_markdown=False)
+                message = gr.Textbox(label="일정, 할 일 또는 수정 요청", placeholder="금요일에 본가 내려가야 해", max_lines=4)
                 with gr.Row():
                     send = gr.Button("보내기", variant="primary")
                     reset = gr.Button("새 일정")
@@ -37,8 +42,8 @@ def build_app(settings: Settings):
                     sample = gr.Button("발표 예시 입력", size="sm")
                     sample_route = gr.Button("출발지·목적지 예시 입력", size="sm")
             with gr.Column(scale=6, min_width=360, elem_id="preview"):
-                gr.Markdown("## 일정과 알림")
-                note = gr.Markdown("일정에 필요한 정보가 모이면 초안이 표시됩니다.")
+                gr.Markdown("## 계획과 알림")
+                note = gr.Markdown("할 일을 말하면 이곳에 초안이 표시됩니다.")
                 table = gr.Dataframe(
                     headers=["구분", "일정", "시작", "종료", "알림"],
                     datatype=["str"] * 5, row_count=0, column_count=5, interactive=False,
@@ -51,9 +56,28 @@ def build_app(settings: Settings):
         def view(result):
             plan = result.get("plan")
             draft = result.get("draft")
+            if not draft or not (draft.title or draft.date or draft.tasks):
+                return [], "할 일을 말하면 이곳에 초안이 표시됩니다."
+
+            title = plain_markdown(draft.title or "새 일정")
+            day = f"{draft.date:%m월 %d일} {WEEKDAYS[draft.date.weekday()]}요일" if draft.date else "날짜 확인 전"
+            start_label = "출발" if draft.basis == "departure" else "시작"
+            timing = f" · {start_label} {draft.start:%H:%M}" if draft.start else ""
+            if draft.end and draft.basis == "event":
+                timing += f" · 종료 {draft.end:%H:%M}"
+            details = [f"**{title}** · {day}{timing}"]
+            if draft.origin or draft.destination:
+                origin = plain_markdown(draft.origin or "출발지 확인 전")
+                destination = plain_markdown(draft.destination or "목적지 확인 전")
+                details.append(f"{origin} → {destination}")
             if not plan:
-                return [], "일정에 필요한 정보가 모이면 초안이 표시됩니다."
-            details = [f"**{escape(draft.title)}** · {draft.date.isoformat()} (한국 시간)"]
+                missing = [question for _, question in draft.missing()]
+                if missing:
+                    details.append("**확인할 사항**\n" + "\n".join(f"- {question}" for question in missing))
+                rows = [["준비 제안", f"{task.title} ({task.minutes}분)", "—", "—", "—"] for task in draft.tasks or []]
+                return rows, "\n\n".join(details)
+            if not result.get("calendar_checked"):
+                details.append("**기존 일정 확인 전** · 캘린더 연결이 필요합니다.")
             if plan.route:
                 route = plan.route
                 route_line = f"**이동** {MODE_NAMES[draft.travel]} · {route.minutes}분 · {route.source}"
@@ -62,7 +86,7 @@ def build_app(settings: Settings):
                 details.append(route_line)
                 if draft.travel == "WALK" and route.source.startswith("Google Maps"):
                     details.append("도보 경로에는 보도나 보행로가 정확히 표시되지 않을 수 있습니다.")
-            details.extend(f"- {escape(notice)}" for notice in plan.notices)
+            details.extend(f"- {plain_markdown(notice)}" for notice in plan.notices)
             if result.get("saved"):
                 label = "캘린더 일정"
                 links = [f"[{label} {i}]({url})" for i, url in enumerate(result.get("links", []), 1)
@@ -72,7 +96,7 @@ def build_app(settings: Settings):
 
         def outputs(result, history):
             rows, details = view(result)
-            enabled = bool(result.get("plan")) and not result.get("saved")
+            enabled = bool(result.get("plan") and result.get("calendar_checked")) and not result.get("saved")
             return ("", history, result, rows, details, "\n".join(result.get("trace", [])),
                     gr.update(interactive=enabled))
 
