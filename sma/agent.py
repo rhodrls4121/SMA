@@ -240,7 +240,27 @@ def local_update(draft: Draft, text: str, now: datetime, pending: str | None) ->
         for mode, words in TRAVEL_WORDS.items():
             for word in words:
                 if re.fullmatch(re.escape(word) + r"(?:로|으로)?(?:\s*(?:갈게|갈 거야|갈거야|요|입니다))?[.!]?", text.lower()):
-            …363 tokens truncated… "plan": None, "calendar_checked": False,
+                    return {"travel": mode}
+    if pending in {"origin", "destination"} and not re.search(r"에서|부터|까지", text):
+        place = re.fullmatch(r"([가-힣\d][가-힣\d .-]{0,32}(?:역|터미널|정류장|공항))(?:이요|요|입니다)?[.!]?", text)
+        if place:
+            return {pending: place[1]}
+    return {}
+
+
+def create_workflow(settings: Settings, clock=lambda: datetime.now(KST)):
+    calendar = GoogleCalendar(settings)
+
+    def extract(state: State):
+        draft = state.get("draft", Draft())
+        text = state["text"]
+        now = clock()
+        pending = state.get("pending")
+        if re.fullmatch(r"(?:이대로\s*)?(?:확정|등록|저장)(?:해\s*줘|해|할게|할래)?[.! ]*", text):
+            reply = "옆에 있는 Google Calendar에 확정 버튼을 눌러주세요." if state.get("calendar_checked") else "초안과 캘린더 연결을 먼저 확인해주세요."
+            return {"reply": reply, "ready": False}
+        if state.get("retry_lookup") and re.fullmatch(r"다시\s*(?:조회|계산|시도)(?:해\s*줘|해)?[.! ]*", text):
+            return {"ready": True, "now": now, "plan": None, "calendar_checked": False,
                     "trace": ["조회 다시 시도"]}
         model_text, trace, turn = "", [], []
         try:
