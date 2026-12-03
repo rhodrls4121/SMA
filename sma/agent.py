@@ -131,8 +131,15 @@ def create_workflow(settings: Settings, clock=lambda: datetime.now(KST)):
         plan = state.get("plan")
         if not plan or state.get("saved"):
             return {"reply": "확정할 새 초안이 없어요. 일정을 입력해주세요."}
-        if not state.get("failed_save") and plan.entries[0].start <= clock():
-            return {"reply": "초안의 첫 시작 시각이 지났어요. 일정을 새로 제안받아주세요.", "plan": None}
+        if not state.get("failed_save"):
+            now = clock()
+            if plan.entries[0].start <= now:
+                return {"reply": "초안의 첫 시작 시각이 지났어요. 일정을 새로 제안받아주세요.", "plan": None}
+            if any(entry.notify_at is not None and entry.notify_at < now for entry in plan.entries):
+                refreshed = propose({**state, "now": now, "plan": None, "trace": []})
+                if refreshed.get("plan"):
+                    refreshed["reply"] = "기존 알림 시각이 지나 새 초안을 만들었어요. 변경된 시각을 확인하고 다시 확정해주세요."
+                return {"plan": None, **refreshed}
         try:
             links = calendar.save(plan)
         except (UserError, OSError) as error:

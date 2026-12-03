@@ -118,6 +118,24 @@ class ScheduleTests(unittest.TestCase):
         self.assertIn("응답 시간이", state["reply"])
         self.assertIsNone(state["plan"])
 
+    def test_expired_reminder_refreshes_preview_and_requires_confirmation(self):
+        draft = Draft(**{**DRAFT, "travel": "NONE", "tasks": []})
+        previous = make_plan(draft, None, [], NOW)
+        now = draft.times()[0] - timedelta(minutes=5)
+        app = create_workflow(Settings(), clock=lambda: now)
+        with patch.object(GoogleCalendar, "busy", return_value=[]), patch.object(
+            GoogleCalendar, "save", return_value=[]
+        ) as save:
+            update = app.invoke({"action": "confirm", "plan": previous, "draft": draft})
+            self.assertIn("다시 확정", update["reply"])
+            self.assertNotEqual(update["plan"].id, previous.id)
+            self.assertEqual(update["plan"].entries[0].reminder, 0)
+            save.assert_not_called()
+
+            stored = app.invoke({**update, "action": "confirm"})
+            self.assertTrue(stored["saved"])
+            save.assert_called_once_with(update["plan"])
+
 
 if __name__ == "__main__":
     unittest.main()

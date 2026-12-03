@@ -60,10 +60,7 @@ ollama pull qwen2.5:3b
 
 ## GitHub Codespaces
 
-1. 저장소의 **Code → Codespaces**에서 연다. 개발 컨테이너가 Python 3.12와 패키지를 설치하고 Gradio의 7860 포트를 전달한다.
-2. [Ollama Linux 안내](https://docs.ollama.com/linux)에 따라 Ollama를 설치한다. 첫 터미널에서 `ollama serve`를 실행하고, 다른 터미널에서 `ollama pull qwen2.5:3b`를 실행한다. CPU에서 실행될 경우 응답이 늦을 수 있으며, 필요하면 `SMA_OLLAMA_TIMEOUT`을 늘린다.
-3. OAuth 브라우저 인증은 Windows에서 먼저 완료한다. [본인 Codespaces secrets](https://github.com/settings/codespaces)에 해당 저장소를 허용하고, `SMA_CALENDAR_TOKEN_JSON`에 생성된 토큰 JSON 전체, `SMA_CALENDAR_ID`에 개인 테스트 캘린더 ID, `SMA_MAPS_API_KEY`에 개인 지도 키를 등록한다. Codespace를 다시 시작해 새 secret을 반영한다.
-4. `.venv/bin/python app.py`를 실행하고 **Ports → 7860 → Open in Browser**로 연다. 포트 공개 범위는 **Private**로 유지한다.
+[Codespaces 시연 방법](docs/codespaces-demo.md)에 OAuth·지도 키 설정, Ollama 실행, 캘린더에서의 알림 확인 순서를 정리했다.
 
 ## 시연과 검증
 
