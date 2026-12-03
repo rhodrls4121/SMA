@@ -3,9 +3,10 @@ import re
 
 import gradio as gr
 
-from sma.agent import SAMPLE_REQUEST, SAMPLE_ROUTE, create_workflow
+from sma.agent import SAMPLE_REQUEST, SAMPLE_ROUTE, create_workflow, is_confirmation
 from sma.config import Settings
-from sma.domain import MODE_NAMES, WEEKDAYS
+from sma.domain import MEAL_NAMES, MODE_NAMES, WEEKDAYS
+from sma.providers import route_link
 
 CSS = """
 .gradio-container { max-width: 1260px !important; }
@@ -55,44 +56,60 @@ def build_app(settings: Settings):
 
         def view(result):
             plan = result.get("plan")
+            preview = plan or result.get("travel_preview")
             draft = result.get("draft")
             if not draft or not (draft.title or draft.date or draft.tasks):
                 return [], "할 일을 말하면 이곳에 초안이 표시됩니다."
 
             title = plain_markdown(draft.title or "새 일정")
             day = f"{draft.date:%m월 %d일} {WEEKDAYS[draft.date.weekday()]}요일" if draft.date else "날짜 확인 전"
-            start_label = "출발" if draft.basis == "departure" else "시작"
+            start_label = {"departure": "출발", "arrival": "방문 시작", "event": "시작"}[draft.basis]
             timing = f" · {start_label} {draft.start:%H:%M}" if draft.start else ""
-            if draft.end and draft.basis == "event":
-                timing += f" · 종료 {draft.end:%H:%M}"
+            if draft.end and draft.basis != "departure":
+                end_label = "방문 종료" if draft.basis == "arrival" else "종료"
+                timing += f" · {end_label} {draft.end:%H:%M}"
             details = [f"**{title}** · {day}{timing}"]
+            if draft.ambiguous_arrival:
+                hour = draft.ambiguous_arrival.strftime("%H:%M").lstrip("0")
+                details.append(f"**도착 목표** {hour} · 오전/오후 확인 전")
+            elif draft.arrival_target:
+                details.append(f"**도착 목표** {draft.arrival_target:%H:%M}")
             if draft.origin or draft.destination:
                 origin = plain_markdown(draft.origin or "출발지 확인 전")
                 destination = plain_markdown(draft.destination or "목적지 확인 전")
                 details.append(f"{origin} → {destination}")
+            if draft.travel:
+                details.append(f"**교통수단** {MODE_NAMES[draft.travel]}")
+            if draft.meal:
+                meal = MEAL_NAMES[draft.meal]
+                details.append(f"**식사** {meal}" + (f" · {draft.meal_minutes}분" if draft.meal != "none" else ""))
             if not plan:
-                missing = [question for _, question in draft.missing()]
-                if missing:
-                    details.append("**확인할 사항**\n" + "\n".join(f"- {question}" for question in missing))
-                rows = [["준비 제안", f"{task.title} ({task.minutes}분)", "—", "—", "—"] for task in draft.tasks or []]
-                return rows, "\n\n".join(details)
-            if not result.get("calendar_checked"):
+                if result.get("pending") and result.get("feedback"):
+                    details.append(plain_markdown(result["feedback"]))
+                if result.get("pending") == "manual_minutes":
+                    details.append(f"[Google 지도에서 경로 확인]({route_link(draft)})")
+            elif not result.get("calendar_checked"):
                 details.append("**기존 일정 확인 전** · 캘린더 연결이 필요합니다.")
-            if plan.route:
-                route = plan.route
-                route_line = f"**이동** {MODE_NAMES[draft.travel]} · {route.minutes}분 · {route.source}"
+            if preview and preview.route:
+                route = preview.route
+                route_line = f"**이동** {route.minutes}분 · {route.source}"
                 if route.link:
                     route_line += f" · [지도에서 경로 확인]({route.link})"
                 details.append(route_line)
                 if draft.travel == "WALK" and route.source.startswith("Google Maps"):
                     details.append("도보 경로에는 보도나 보행로가 정확히 표시되지 않을 수 있습니다.")
-            details.extend(f"- {plain_markdown(notice)}" for notice in plan.notices)
+            if preview:
+                details.extend(f"- {plain_markdown(notice)}" for notice in preview.notices)
             if result.get("saved"):
                 label = "캘린더 일정"
                 links = [f"[{label} {i}]({url})" for i, url in enumerate(result.get("links", []), 1)
                          if url.startswith("https://www.google.com/calendar/")]
                 details.append(" · ".join(links) if links else f"**{calendar_name} 저장 완료**")
-            return plan.table(), "\n\n".join(details)
+            rows = preview.table() if preview else [
+                ["준비 제안", f"{task.title} ({task.minutes}분)", "—", "—", "—"]
+                for task in draft.tasks or []
+            ]
+            return rows, "\n\n".join(details)
 
         def outputs(result, history):
             rows, details = view(result)
@@ -102,13 +119,14 @@ def build_app(settings: Settings):
 
         def send_message(text, history, state):
             clean = (text or "").strip()
-            if not clean or len(clean) > 1500 or state.get("failed_save"):
+            confirming = is_confirmation(clean)
+            if not clean or len(clean) > 1500 or (state.get("failed_save") and not confirming):
                 if clean:
                     guidance = ("기존 초안을 다시 확정하거나 새 일정으로 넘어가세요."
                                 if state.get("failed_save") else "일정은 1,500자 이내로 입력해주세요.")
                     history = [*history, {"role": "assistant", "content": guidance}]
                 return outputs(state, history)
-            if state.get("saved"):
+            if state.get("saved") and not confirming:
                 state = {}
             result = workflow.invoke({**state, "action": "message", "text": clean})
             history = [*history, {"role": "user", "content": clean},

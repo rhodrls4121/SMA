@@ -50,7 +50,7 @@ def lookup_route(draft: Draft, settings: Settings) -> Route | None:
     if not settings.maps_key:
         raise UserError("Google Maps API 키가 없어요. 지도를 확인한 뒤 '소요 45'처럼 직접 입력할 수 있어요.")
 
-    target = draft.start_at() - timedelta(minutes=draft.arrival_buffer)
+    target = draft.route_target()
     body = {
         "origin": {"address": draft.origin}, "destination": {"address": draft.destination},
         "travelMode": draft.travel, "regionCode": "KR", "languageCode": "ko",

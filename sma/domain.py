@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import date as CalendarDate
 from datetime import datetime, time, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -13,6 +13,7 @@ MODE_NAMES = {
     "BICYCLE": "자전거", "NONE": "이동 없음",
 }
 Mode = Literal["TRANSIT", "DRIVE", "WALK", "BICYCLE", "NONE"]
+MEAL_NAMES = {"before_departure": "출발 전", "after_arrival": "도착 후", "none": "생략"}
 WEEKDAYS = "월화수목금토일"
 UNSPECIFIC_PLACES = {"집", "우리 집", "본가", "학교", "회사", "숙소", "캠퍼스", "현재 위치"}
 
@@ -31,16 +32,40 @@ class Draft(BaseModel):
     date: CalendarDate | None = None
     start: time | None = None
     end: time | None = None
-    basis: Literal["event", "departure"] = "event"
+    basis: Literal["event", "departure", "arrival"] = "event"
+    arrival_target: time | None = None
+    ambiguous_arrival: time | None = None
     travel: Mode | None = None
     origin: str | None = Field(default=None, max_length=200)
     destination: str | None = Field(default=None, max_length=200)
     tasks: list[Task] | None = Field(default=None, max_length=8)
     manual_minutes: int | None = Field(default=None, ge=1, le=1440)
-    arrival_buffer: int = Field(default=10, ge=0, le=120)
+    arrival_buffer: int | None = Field(default=None, ge=0, le=120)
     reminder: int = Field(default=10, ge=0, le=1440)
+    item_reminders: dict[Literal["이동", "식사", "일정"], Annotated[int, Field(ge=0, le=1440)]] = Field(default_factory=dict)
+    meal: Literal["before_departure", "after_arrival", "none"] | None = None
+    meal_minutes: int = Field(default=30, ge=5, le=240)
+    visit_minutes: int = Field(default=90, ge=5, le=720)
 
     def missing(self) -> list[tuple[str, str]]:
+        if self.basis == "arrival":
+            questions = []
+            if not self.title:
+                questions.append(("title", "어떤 일정이나 할 일을 계획할까요?"))
+            if not self.date:
+                questions.append(("date", "언제 갈 예정인가요?"))
+            if self.ambiguous_arrival:
+                hour = self.ambiguous_arrival.strftime("%H:%M").lstrip("0")
+                questions.append(("arrival_period", f"도착 목표 {hour}은 오전인가요, 오후인가요?"))
+            elif not self.arrival_target:
+                questions.append(("arrival_target", "몇 시까지 도착해야 하나요?"))
+            if not self.destination or self.destination in UNSPECIFIC_PLACES:
+                questions.append(("destination", "어디에 도착해야 하나요?"))
+            if not self.origin or self.origin in UNSPECIFIC_PLACES:
+                questions.append(("origin", "어디에서 출발하나요?"))
+            if self.travel in {None, "NONE"}:
+                questions.append(("travel", "어떤 교통수단으로 갈 예정인가요?"))
+            return questions
         departure = self.basis == "departure"
         questions = [
             ("title", "어떤 일정이나 할 일을 계획할까요?"),
@@ -68,7 +93,14 @@ class Draft(BaseModel):
         return missing
 
     def start_at(self) -> datetime:
-        return datetime.combine(self.date, self.start, KST)
+        return datetime.combine(self.date, self.arrival_target if self.basis == "arrival" else self.start, KST)
+
+    def route_target(self) -> datetime:
+        buffer = self.arrival_buffer if self.arrival_buffer is not None else (0 if self.basis == "arrival" else 10)
+        return self.start_at() - timedelta(minutes=buffer)
+
+    def reminder_for(self, kind: str) -> int:
+        return self.item_reminders.get(kind, self.reminder)
 
     def times(self) -> tuple[datetime, datetime]:
         return (
@@ -154,7 +186,7 @@ def make_plan(draft: Draft, route: Route | None, busy: Busy, now: datetime) -> P
     result = []
     for entry in sorted(entries, key=lambda item: item.start):
         # A calendar cannot deliver a notification that would already have fired.
-        if entry.notify_at < now:
+        if entry.notify_at is not None and entry.notify_at < now:
             if entry.start == now:
                 entry = Entry(entry.kind, entry.title, entry.start, entry.end, None, entry.location)
                 notices.append(f"‘{entry.title}’은 바로 시작하므로 알림 없이 표시합니다.")
@@ -173,12 +205,34 @@ def planned_entries(draft: Draft, route: Route | None) -> list[Entry]:
         if draft.basis == "departure":
             depart = max(start, route.departure or start)
         else:
-            target = start - timedelta(minutes=draft.arrival_buffer)
+            target = draft.route_target()
             depart = min(route.departure or target - duration, target - duration)
         entries.append(Entry("이동", f"{draft.title} 출발", depart, depart + duration,
-                             draft.reminder, draft.destination))
+                             draft.reminder_for("이동"), draft.destination))
     if draft.basis == "event":
         entries.append(Entry("일정", draft.title, start, draft.times()[1], draft.reminder, draft.destination))
+    if draft.basis == "arrival" and entries:
+        journey = entries[0]
+        meal_duration = timedelta(minutes=draft.meal_minutes)
+        visit = journey.end
+        if draft.meal == "before_departure":
+            entries.insert(0, Entry("식사", "출발 전 식사", journey.start - meal_duration,
+                                    journey.start, draft.reminder_for("식사"), draft.origin))
+        if draft.meal == "after_arrival":
+            entries.append(Entry("식사", "도착 후 식사", journey.end,
+                                 journey.end + meal_duration, draft.reminder_for("식사"), draft.destination))
+            visit += meal_duration
+        if draft.meal is not None:
+            if draft.start is not None:
+                requested = datetime.combine(draft.date, draft.start, KST)
+                if requested < visit:
+                    raise UserError(f"이동과 식사를 마친 뒤인 {visit:%H:%M}부터 방문할 수 있어요. 방문 시작 시각을 조정해주세요.")
+                visit = requested
+            end = (datetime.combine(draft.date, draft.end, KST) if draft.end is not None
+                   else visit + timedelta(minutes=draft.visit_minutes))
+            if end <= visit:
+                raise UserError("방문 종료 시각을 방문 시작 시각보다 늦게 알려주세요.")
+            entries.append(Entry("일정", draft.title, visit, end, draft.reminder_for("일정"), draft.destination))
     if not entries:
         raise UserError("출발 일정을 계산하려면 이동 시간을 확인해야 해요.")
     return entries
