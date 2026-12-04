@@ -133,8 +133,7 @@ def draft_arguments(message: dict) -> tuple[dict | None, bool]:
     return None, False
 
 
-def read_ollama(state: State, draft: Draft, now: datetime, settings: Settings) -> tuple[dict | None, str, list[str], list[dict]]:
-    started = monotonic()
+def ollama_request(state: State, draft: Draft, now: datetime, settings: Settings) -> dict:
     text = state["text"]
     try:
         prompt = PROMPT_PATH.read_text(encoding="utf-8").strip()
@@ -148,32 +147,40 @@ def read_ollama(state: State, draft: Draft, now: datetime, settings: Settings) -
         "직전 확인 항목": state.get("pending"),
         "직전 확인 내용": state.get("feedback"),
     }
+    return {
+        "model": settings.model,
+        "stream": False,
+        "keep_alive": "10m",
+        "messages": [
+            {"role": "system", "content": prompt + "\n" + json.dumps(context, ensure_ascii=False)},
+            *state.get("tool_turn", []),
+            {"role": "user", "content": text},
+        ],
+        "tools": [{"type": "function", "function": {
+            "name": TOOL_NAME, "description": "일정과 준비 초안에 새 정보 및 사용자가 요청한 변경을 반영",
+            "parameters": TOOL_SCHEMA,
+        }}],
+        "options": {"temperature": 0, "num_predict": 360, "num_ctx": 4096},
+    }
+
+
+def read_ollama(state: State, draft: Draft, now: datetime, settings: Settings) -> tuple[dict | None, str, list[str], list[dict]]:
+    started = monotonic()
+    body = ollama_request(state, draft, now, settings)
+    text = state["text"]
     try:
         response = requests.post(
             settings.ollama_url + "/api/chat",
-            json={
-                "model": settings.model,
-                "stream": False,
-                "keep_alive": "10m",
-                "messages": [
-                    {"role": "system", "content": prompt + "\n" + json.dumps(context, ensure_ascii=False)},
-                    *state.get("tool_turn", []),
-                    {"role": "user", "content": text},
-                ],
-                "tools": [{"type": "function", "function": {
-                    "name": TOOL_NAME, "description": "일정과 준비 초안에 새 정보 및 사용자가 요청한 변경을 반영",
-                    "parameters": TOOL_SCHEMA,
-                }}],
-                "options": {"temperature": 0, "num_predict": 360, "num_ctx": 4096},
-            },
+            json=body,
             timeout=settings.ollama_timeout,
         )
         response.raise_for_status()
         payload = response.json()
         message = payload["message"]
         trace = [f"Ollama 응답 · {monotonic() - started:.2f}초"]
-        if isinstance(payload.get("load_duration"), (int, float)) and payload["load_duration"] >= 100_000_000:
-            trace.append(f"모델 로드 · {payload['load_duration'] / 1e9:.2f}초")
+        for field, label in (("load_duration", "모델 로드"), ("prompt_eval_duration", "입력 처리"), ("eval_duration", "응답 생성")):
+            if isinstance(duration := payload.get(field), (int, float)) and duration >= 100_000_000:
+                trace.append(f"{label} · {duration / 1e9:.2f}초")
 
         arguments, recovered = draft_arguments(message)
         if arguments is not None:

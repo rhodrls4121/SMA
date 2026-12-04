@@ -51,13 +51,17 @@ ollama pull qwen2.5:3b
 .\.venv\Scripts\python.exe auth_calendar.py "C:\경로\client_secret.json"
 ```
 
-`.env`에 캘린더 ID와 지도 키를 설정한 후 실행한다.
+`.env`에 캘린더 ID와 지도 키를 설정한 후 `run-sma.cmd`를 더블 클릭하거나 PowerShell에서 실행한다. 앱이 시작되면 기본 브라우저가 열린다.
 
 ```powershell
-.\.venv\Scripts\python.exe app.py
+.\run-sma.cmd
 ```
 
-브라우저에서 `http://127.0.0.1:7860`을 연다. Ollama 주소와 모델은 `SMA_OLLAMA_URL`, `SMA_OLLAMA_MODEL`에서 조정할 수 있다. 모델을 바꿀 때 실제 펑션 콜링 한 건을 먼저 검증한다.
+Ollama 주소와 모델은 `SMA_OLLAMA_URL`, `SMA_OLLAMA_MODEL`에서 조정할 수 있다. 모델을 바꿀 때 실제 펑션 콜링 한 건을 먼저 검증한다.
+
+## Ollama 속도 측정
+
+Windows PowerShell에서 `.\run-sma.cmd --benchmark`를 실행한다. Codespaces나 Linux에서는 `.venv/bin/python -m sma.benchmark`를 사용한다. 앱과 동일한 일정 펑션콜링 요청을 다섯 번 보내고 서버가 보고한 로딩 시간, 입력 처리 시간, 생성 속도, 모델 적재 위치를 표시한다. 같은 요청을 반복하므로 뒤의 요청에는 Ollama 캐시 효과가 포함될 수 있다. 벤치마크에서는 지도와 캘린더를 호출하지 않는다. 앱에서 각 서비스의 응답 시간은 **처리 기록**에 나온다.
 
 ## GitHub Codespaces
 

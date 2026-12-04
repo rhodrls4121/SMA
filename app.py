@@ -1,3 +1,4 @@
+from argparse import ArgumentParser
 from html import escape
 import re
 
@@ -148,9 +149,13 @@ def build_app(settings: Settings):
 
 
 if __name__ == "__main__":
+    parser = ArgumentParser(description="SMA 일정관리")
+    parser.add_argument("--open", action="store_true", help="시작할 때 기본 브라우저 열기")
+    args = parser.parse_args()
     config = Settings.from_env()
     build_app(config).queue().launch(
         server_name=config.host, server_port=config.port, share=False,
+        inbrowser=args.open,
         theme=gr.themes.Soft(primary_hue="indigo", neutral_hue="slate"),
         css=CSS,
     )
