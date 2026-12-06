@@ -48,14 +48,14 @@ def lookup_route(draft: Draft, settings: Settings) -> Route | None:
     if draft.manual_minutes:
         return Route(draft.manual_minutes, "사용자 입력", link=link)
     if not settings.maps_key:
-        raise UserError("Google Maps API 키가 없어요. 지도를 확인한 뒤 '소요 45'처럼 직접 입력할 수 있어요.")
+        raise UserError("자동 경로 조회는 아직 연결되지 않았어요. 오른쪽 지도 링크에서 걸리는 시간을 확인한 뒤 ‘3시간’처럼 알려주세요.")
 
-    target = draft.start_at() - timedelta(minutes=draft.arrival_buffer)
+    target = draft.route_target()
     body = {
         "origin": {"address": draft.origin}, "destination": {"address": draft.destination},
         "travelMode": draft.travel, "regionCode": "KR", "languageCode": "ko",
     }
-    fields = "routes.duration"
+    fields = "routes.duration,geocodingResults.origin.partialMatch,geocodingResults.destination.partialMatch"
     if draft.travel == "TRANSIT":
         if draft.basis == "departure":
             body["departureTime"] = google_time(draft.start_at())
@@ -71,7 +71,14 @@ def lookup_route(draft: Draft, settings: Settings) -> Route | None:
             timeout=15,
         )
         response.raise_for_status()
-        result = response.json()["routes"][0]
+        payload = response.json()
+        result = payload["routes"][0]
+        matches = payload.get("geocodingResults", {})
+        partial = [label for field, label in (("origin", "출발지"), ("destination", "목적지"))
+                   if matches.get(field, {}).get("partialMatch")]
+        if partial:
+            places = "와 ".join(partial)
+            raise UserError(f"Google 지도에서 {places} 이름이 일부만 일치해요. 정확한 장소 이름이나 주소를 알려주세요.")
         minutes = max(1, math.ceil(duration_seconds(result["duration"]) / 60))
         departure = None
         if draft.travel == "TRANSIT":
@@ -96,6 +103,13 @@ def lookup_route(draft: Draft, settings: Settings) -> Route | None:
             source += (" · 요청 출발 시각 기준" if draft.basis == "departure"
                        else " · 도착 목표에서 소요시간을 뺀 출발 추정")
         return Route(minutes, source, departure, link)
+    except requests.HTTPError as error:
+        status = error.response.status_code if error.response is not None else None
+        if status in (401, 403):
+            raise UserError("Google Routes가 조회를 거절했어요. 설정에서 키와 Routes API 권한을 확인하거나, 지도에서 본 소요시간을 알려주세요.") from None
+        if status == 429:
+            raise UserError("Google Routes 조회 한도에 걸렸어요. 잠시 뒤 다시 조회하거나, 지도에서 본 소요시간을 알려주세요.") from None
+        raise UserError(ROUTE_FAILURE) from None
     except (requests.RequestException, KeyError, ValueError, IndexError, TypeError):
         raise UserError(ROUTE_FAILURE) from None
 
@@ -121,24 +135,28 @@ def calendar_event(plan: Plan, index: int) -> dict:
 
 
 class GoogleCalendar:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, user_credentials: Credentials | None = None):
         self.settings = settings
+        self.user_credentials = user_credentials
 
     def session(self) -> AuthorizedSession:
+        if self.user_credentials is not None:
+            return AuthorizedSession(self.user_credentials)
         if not self.settings.calendar_id or self.settings.calendar_id == "primary":
-            raise UserError("SMA_CALENDAR_ID에 직접 만든 테스트 캘린더의 ID를 지정해주세요.")
+            raise UserError("Google 캘린더가 연결되지 않았어요. 자동 등록하려면 ‘API 연결 설정’에서 테스트 캘린더를 연결해주세요.")
         try:
             info = json.loads(self.settings.token_json) if self.settings.token_json else json.loads(
                 self.settings.token_path.read_text(encoding="utf-8-sig")
             )
             credentials = Credentials.from_authorized_user_info(info, SCOPES)
         except (OSError, ValueError, TypeError, AttributeError):
-            raise UserError("Calendar 인증 정보가 없거나 잘못됐어요. README의 OAuth 설정을 확인해주세요.") from None
+            raise UserError("Google 캘린더 로그인이 필요해요. ‘API 연결 설정’에서 다시 연결해주세요.") from None
         return AuthorizedSession(credentials)
 
     @property
     def url(self) -> str:
-        return f"{CALENDAR_API}/calendars/{quote(self.settings.calendar_id, safe='')}/events"
+        calendar_id = "primary" if self.user_credentials is not None else self.settings.calendar_id
+        return f"{CALENDAR_API}/calendars/{quote(calendar_id, safe='')}/events"
 
     def busy(self, start: datetime, end: datetime) -> Busy:
         occupied = []
@@ -162,8 +180,19 @@ class GoogleCalendar:
                     if not page.get("nextPageToken"):
                         break
                     params["pageToken"] = page["nextPageToken"]
-        except (requests.RequestException, GoogleAuthError, ValueError, TypeError, KeyError):
-            raise UserError("Google Calendar 일정을 조회할 수 없어요. 테스트 캘린더 ID와 OAuth 권한을 확인해주세요.") from None
+        except requests.HTTPError as error:
+            status = error.response.status_code if error.response is not None else None
+            if status in (401, 403):
+                raise UserError("Google 캘린더 접근이 거절됐어요. ‘API 연결 설정’에서 다시 로그인하고 캘린더 권한을 확인해주세요.") from None
+            if status == 404:
+                raise UserError("테스트 캘린더를 찾을 수 없어요. ‘API 연결 설정’에서 캘린더 ID를 확인해주세요.") from None
+            if status == 429:
+                raise UserError("Google 캘린더 조회 한도에 걸렸어요. 잠시 뒤 ‘다시 조회’해주세요.") from None
+            raise UserError("Google 캘린더 조회에 실패했어요. 잠시 뒤 ‘다시 조회’해주세요.") from None
+        except GoogleAuthError:
+            raise UserError("Google 캘린더 인증에 실패했어요. ‘API 연결 설정’에서 다시 로그인해주세요.") from None
+        except (requests.RequestException, ValueError, TypeError, KeyError):
+            raise UserError("Google 캘린더 일정을 확인할 수 없어요. 연결 상태를 확인하고 ‘다시 조회’해주세요.") from None
         return occupied
 
     def save(self, plan: Plan) -> list[str]:

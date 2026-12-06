@@ -1,5 +1,5 @@
 import re
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 
 from .domain import WEEKDAYS
 
@@ -11,10 +11,14 @@ DATE_PATTERN = re.compile(
 )
 RELATIVE_DAYS = {"오늘": 0, "내일": 1, "모레": 2, "글피": 3}
 WEEK_OFFSETS = {"이번": 0, "다음": 1, "다다음": 2, "지난": -1}
+KOREAN_HOURS = {word: hour for hour, word in enumerate(
+    ("한", "두", "세", "네", "다섯", "여섯", "일곱", "여덟", "아홉", "열", "열한", "열두"), 1
+)}
 TIME_PATTERN = re.compile(
     r"(?<!\d)(?:(?P<period>오전|오후|아침|낮|저녁|밤|새벽)\s*)?"
     r"(?:(?P<hour>\d{1,2}):(?P<minute>\d{2})"
-    r"|(?P<korean_hour>\d{1,2})\s*시(?!간)(?:\s*(?:(?P<half>반)|(?P<korean_minute>\d{1,2})\s*분))?)"
+    r"|(?P<korean_hour>\d{1,2}|(?<![가-힣])(?:열두|열한|다섯|여섯|일곱|여덟|아홉|열|한|두|세|네))"
+    r"\s*시(?!간)(?:\s*(?:(?P<half>반)|(?P<korean_minute>\d{1,2})\s*분))?)"
 )
 
 
@@ -57,9 +61,15 @@ def resolve_date(text: str, today: date) -> date | None:
     return None
 
 
-def clock_value(match: re.Match, period: str | None = None) -> str | None:
-    hour = int(match["hour"] or match["korean_hour"])
+def clock_parts(match: re.Match) -> tuple[int, int]:
+    value = match["hour"] or match["korean_hour"]
+    hour = KOREAN_HOURS[value] if value in KOREAN_HOURS else int(value)
     minute = 30 if match["half"] else int(match["minute"] or match["korean_minute"] or 0)
+    return hour, minute
+
+
+def clock_value(match: re.Match, period: str | None = None) -> str | None:
+    hour, minute = clock_parts(match)
     period = match["period"] or period
     if period:
         if not 1 <= hour <= 12:
@@ -83,9 +93,12 @@ def mentioned_times(text: str) -> list[str]:
     return values
 
 
-def simple_datetime_edit(text: str, today: date, pending: str | None) -> dict:
+def simple_datetime_edit(text: str, today: date, pending: str | None, *, relative_to: date | None = None,
+                         keep_ambiguous: bool = False) -> dict:
     """Parse only an isolated date or time reply. Complete sentences go to the model."""
     dates = date_mentions(text, today)
+    if relative_to and (relative := re.search(r"(?:다음\s*날|이튿날|그날|당일|같은\s*날)", text)):
+        dates.append((relative, relative_to + timedelta(days=int(relative[0] not in {"그날", "당일", "같은 날", "같은날"}))))
     clocks = list(TIME_PATTERN.finditer(text))
     if len(dates) > 1 or len(clocks) > 1 or not (dates or clocks):
         return {}
@@ -95,9 +108,56 @@ def simple_datetime_edit(text: str, today: date, pending: str | None) -> dict:
         remainder = remainder[:start] + " " + remainder[end:]
     if not re.fullmatch(r"[\s.!?]*(?:(?:에|로|으로|야|이야|요|이요|입니다|해줘|바꿔줘|바꿔|맞아)[\s.!?]*)*", remainder):
         return {}
-    patch = {"date": dates[0][1]} if dates else {}
+    day = dates[0][1] if dates else None
+    date_field = "end_date" if pending == "end" else "date"
+    patch = {date_field: day} if day else {}
     if clocks:
-        if pending not in {"start", "end"} or (value := clock_value(clocks[0])) is None:
+        if pending not in {"start", "end", "arrival_target"}:
+            return {}
+        value = clock_value(clocks[0])
+        if value is None:
+            hour, minute = clock_parts(clocks[0])
+            if keep_ambiguous and pending in {"start", "end"} and not clocks[0]["period"] and 1 <= hour <= 12 and minute <= 59:
+                return {"pending_clock": {"field": pending, "clock": time(hour, minute), "day": day}}
             return {}
         patch[pending] = value
     return patch
+
+
+def resolve_period(text: str, clock: time) -> time | None:
+    period = re.fullmatch(r"(오전|오후|아침|낮|저녁|밤|새벽)(?:이요|요|이야|야|입니다|가\s*맞아(?:요)?)?[.!\s]*", text)
+    if period:
+        hour = clock.hour % 12 + (12 if period[1] in {"오후", "낮", "저녁", "밤"} else 0)
+        return clock.replace(hour=hour)
+    return None
+
+
+def arrival_edit(text: str, pending: str | None, ambiguous: time | None, *, travel_deadline: bool = False) -> dict:
+    if ambiguous and (value := resolve_period(text, ambiguous)):
+        return {"arrival_target": value, "ambiguous_arrival": None}
+
+    clocks = list(TIME_PATTERN.finditer(text))
+    arrival_word = r"도착|도달"
+    matches = [
+        match for match in clocks
+        if re.search(r"(?:도착|도달)(?:\s*(?:목표|기준))?(?:\s*(?:시각|시간))?\s*(?:은|는|을|를|으로|로)?\s*[:：]?\s*$", text[:match.start()])
+        or re.match(rf"\s*(?:까지(?:는)?|에(?:는)?|이면)?\s*(?:꼭\s*)?(?:{arrival_word})", text[match.end():])
+    ]
+    if not matches and travel_deadline and len(clocks) == 1:
+        matches = [match for match in clocks if re.match(r"\s*까지(?:는)?", text[match.end():])]
+    if not matches and pending in {"arrival_target", "arrival_period"} and len(clocks) == 1:
+        match = clocks[0]
+        remainder = DATE_PATTERN.sub("", text[:match.start()] + " " + text[match.end():])
+        if re.fullmatch(r"[\s.!?,]*(?:(?:까지|로|에|요|야|이야|맞아|바꿔\s*줘|바꿔|해\s*줘)[\s.!?,]*)*", remainder):
+            matches = [match]
+    if len(matches) != 1:
+        return {}
+    match = matches[0]
+    patch = {"basis": "arrival", "arrival_target": None, "ambiguous_arrival": None}
+    if value := clock_value(match):
+        patch["arrival_target"] = value
+    elif match["korean_hour"] and not match["period"]:
+        hour, minute = clock_parts(match)
+        if 1 <= hour <= 12 and minute <= 59:
+            patch["ambiguous_arrival"] = time(hour, minute)
+    return patch if patch["arrival_target"] or patch["ambiguous_arrival"] else {}

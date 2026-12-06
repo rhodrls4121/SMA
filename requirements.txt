@@ -1,7 +1,10 @@
 gradio==6.33.0
+fastapi==0.165.2
+uvicorn==0.55.0
 langgraph==1.2.25
 google-auth==2.63.2
 google-auth-oauthlib==1.5.0
+oauthlib==4.0.1
 pydantic==2.14.4
 python-dotenv==1.2.4
 requests==2.34.2

@@ -1,5 +1,9 @@
+import asyncio
+import json
 import unittest
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 from requests import Timeout
@@ -7,7 +11,8 @@ from requests import Timeout
 from sma.agent import TOOL_NAME, create_workflow
 from sma.config import Settings
 from sma.domain import KST, Draft, Route, UserError, make_plan
-from sma.providers import GoogleCalendar, calendar_event, lookup_route
+from sma.draft_store import DraftStore
+from sma.providers import ROUTES_API, GoogleCalendar, calendar_event, lookup_route
 
 NOW = datetime(2026, 12, 3, 10, tzinfo=KST)
 DRAFT = {
@@ -46,13 +51,16 @@ class ScheduleTests(unittest.TestCase):
         with patch("requests.post", side_effect=[
             tool_reply(initial), tool_reply({"origin": "오산역", "destination": "수원역"}), route
         ]) as http_post, patch.object(GoogleCalendar, "session", return_value=fake_session):
-            state = app.invoke({"action": "message", "text": "내일 14:00~15:00 팀 발표, 대중교통으로 가"})
+            state = app.invoke({"action": "message", "text": "내일 14:00~15:00 팀 발표, 대중교통으로 가. 준비도 필요해"})
             self.assertIn("출발", state["reply"])
             self.assertIsNone(state["plan"])
             self.assertEqual(http_post.call_count, 1)
             self.assertIn(TOOL_NAME, http_post.call_args.kwargs["json"]["tools"][0]["function"]["name"])
 
+            state = app.invoke({**state, "text": "오후 1시 50분까지 도착"})
             state = app.invoke({**state, "action": "message", "text": "오산역에서 수원역"})
+            self.assertEqual(state["pending"], "meal")
+            state = app.invoke({**state, "text": "생략"})
             self.assertEqual(len(state["plan"].entries), 4)
             travel = state["plan"].entries[2]
             self.assertEqual(travel.start.strftime("%H:%M"), "13:11")
@@ -72,6 +80,15 @@ class ScheduleTests(unittest.TestCase):
                 lookup_route(Draft(**DRAFT), Settings(maps_key="unit-test-key"))
         manual = lookup_route(Draft(**DRAFT, manual_minutes=42), Settings())
         self.assertEqual((manual.minutes, manual.source), (42, "사용자 입력"))
+
+    def test_partial_place_match_requires_clarification(self):
+        mapped = response({"routes": [{"duration": "2100s"}],
+                           "geocodingResults": {"destination": {"partialMatch": True}}})
+        with patch("requests.post", return_value=mapped) as request:
+            with self.assertRaisesRegex(UserError, "목적지 이름이 일부만 일치"):
+                lookup_route(Draft(**DRAFT), Settings(maps_key="unit-test-key"))
+        self.assertIn("geocodingResults.destination.partialMatch",
+                      request.call_args.kwargs["headers"]["X-Goog-FieldMask"])
 
     def test_preparation_avoids_busy_blocks_and_late_start(self):
         draft = Draft(**DRAFT)
@@ -126,23 +143,22 @@ class ScheduleTests(unittest.TestCase):
         ]) as call:
             state = app.invoke({"action": "message", "text": "나 금요일에 본가내려가"})
             self.assertEqual(state["draft"].date, date(2026, 12, 4))
-            self.assertEqual(state["draft"].basis, "departure")
+            self.assertEqual(state["draft"].basis, "travel")
             self.assertIsNone(state["draft"].start)
-            self.assertIn("출발할", state["reply"])
-            self.assertTrue(state["draft"].tasks)
+            self.assertIn("도착 시각", state["reply"])
+            self.assertFalse(state["draft"].tasks)
 
             corrected = app.invoke({**state, "text": "내일이 금요일인데, 본가 내려갈 거야"})
             self.assertEqual(corrected["draft"].date, date(2026, 12, 4))
-            self.assertIn("출발할", corrected["reply"])
+            self.assertIn("도착 시각", corrected["reply"])
             messages = call.call_args.kwargs["json"]["messages"]
-            self.assertEqual(messages[-2]["role"], "tool")
-            self.assertIn("추가 정보 필요", messages[-2]["content"])
+            self.assertIn("직전 확인 항목", messages[0]["content"])
 
-            later = app.invoke({**corrected, "text": "12월 4일 저녁 6시야"})
+            later = app.invoke({**corrected, "text": "12월 4일 저녁 6시에 출발"})
             self.assertEqual(later["draft"].start, time(18))
             self.assertIsNone(later["draft"].end)
             self.assertIn("교통수단", later["reply"])
-            self.assertEqual(call.call_count, 2)
+            self.assertEqual(call.call_count, 1)
 
     def test_task_proposal_and_edit_before_dates_or_lookup(self):
         app = create_workflow(Settings(), clock=lambda: NOW)
@@ -155,6 +171,8 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(len(state["draft"].tasks), 2)
             self.assertIn("언제", state["reply"])
             edited = app.invoke({**state, "text": "슬라이드 준비 빼고 자료 조사를 45분으로 바꿔줘"})
+            self.assertEqual(edited["draft"], state["draft"])
+            edited = app.invoke({**edited, "text": "네"})
             self.assertEqual([(t.title, t.minutes) for t in edited["draft"].tasks], [("자료 조사", 45)])
             app.invoke({**edited, "action": "confirm"})
         busy.assert_not_called()
@@ -224,6 +242,205 @@ class ScheduleTests(unittest.TestCase):
             stored = app.invoke({**update, "action": "confirm"})
             self.assertTrue(stored["saved"])
             save.assert_called_once_with(update["plan"])
+
+
+class MuseumTripTests(unittest.TestCase):
+    def setUp(self):
+        settings = Settings(maps_key="test-maps-key", calendar_id="test-calendar")
+        workflow = create_workflow(settings, clock=lambda: NOW)
+
+        async def build_demo():
+            from app import build_app
+
+            with patch("app.create_workflow", return_value=workflow):
+                return build_app(settings)
+
+        demo = asyncio.run(build_demo())
+        callbacks = {fn.api_name: fn.fn for fn in demo.fns.values()}
+        self.message = callbacks["message"]
+        self.confirm = callbacks["confirm"]
+        self.history, self.state = [], {}
+        self.calendar = MagicMock()
+        self.calendar.__enter__.return_value = self.calendar
+        self.calendar.get.return_value = response({"items": []})
+        self.calendar.post.return_value = response({"htmlLink": "https://www.google.com/calendar/event"})
+        calendar = patch.object(GoogleCalendar, "session", return_value=self.calendar)
+        calendar.start()
+        self.addCleanup(calendar.stop)
+
+    def say(self, text):
+        _, self.history, self.state, rows, details, _, button = self.message(text, self.history, self.state)
+        return rows, details, button["interactive"]
+
+    def museum_arrival(self):
+        self.say("나 국립중앙박물관 가려고")
+        self.say("내일 갈 거야. 한 시까지 도착해야 해.")
+        self.say("오후야")
+
+    def test_museum_turns_update_gradio_preview_and_text_confirmation_is_idempotent(self):
+        route = response({"routes": [{"duration": "3600s"}]})
+        with patch("requests.post", side_effect=[
+            response({"message": {"content": "어떤 일정이나 할 일을 계획할까요?"}}), route,
+        ]) as post:
+            _, details, enabled = self.say("나 국립중앙박물관 가려고")
+            self.assertIn("**국립중앙박물관 방문**", details)
+            self.assertEqual(self.state["draft"].destination, "국립중앙박물관")
+            self.assertEqual(self.state["pending"], "basis")
+            self.assertFalse(enabled)
+
+            rows, details, enabled = self.say("내일 갈 거야. 한 시까지 도착해야 해.")
+            self.assertEqual(rows, [])
+            self.assertIn("12월 04일", details)
+            self.assertIn("1:00 · 오전/오후 확인 전", details)
+            self.assertEqual(self.state["pending"], "arrival_period")
+            self.assertIsNone(self.state["draft"].start)
+            self.assertNotIn("어디에서", self.state["reply"])
+            self.assertFalse(enabled)
+
+            _, details, enabled = self.say("오후야")
+            self.assertIn("**도착 목표** 13:00", details)
+            self.assertIn("어디에서 출발하나요?", self.state["reply"])
+            self.assertNotIn("어떤 교통수단", self.state["reply"])
+            self.assertFalse(enabled)
+
+            self.say("지금까지 무슨 계획이야?")
+            messages = post.call_args.kwargs["json"]["messages"]
+            context = json.loads(messages[0]["content"].splitlines()[-1])
+            self.assertEqual(context["초안"]["destination"], "국립중앙박물관")
+            self.assertEqual(context["초안"]["arrival_target"], "13:00:00")
+            self.assertIn("오후야", context["최근 사용자 발화"])
+            self.assertEqual(context["직전 확인 항목"], "origin")
+            self.assertIn("어디에서 출발하나요?", self.state["reply"])
+
+            rows, details, enabled = self.say("오산에서 대중교통으로 갈 거야")
+            self.assertEqual(post.call_args.args[0], ROUTES_API)
+            self.assertEqual(post.call_args.kwargs["json"]["arrivalTime"], "2026-12-04T04:00:00Z")
+            self.assertEqual(post.call_args.kwargs["json"]["origin"]["address"], "오산")
+            self.assertEqual(post.call_args.kwargs["json"]["destination"]["address"], "국립중앙박물관")
+            self.assertEqual(post.call_args.kwargs["json"]["travelMode"], "TRANSIT")
+            self.assertIn("오산 → 국립중앙박물관", details)
+            self.assertIn("**교통수단** 대중교통", details)
+            self.assertIn("이동이 식사 시간과 겹쳐요", self.state["reply"])
+            self.assertEqual([row[0] for row in rows], ["이동"])
+            self.assertEqual(rows[0][2:], ["12-04 12:00", "12-04 13:00", "12-04 11:50"])
+            self.assertFalse(enabled)
+            self.say("이대로 등록해줘")
+            self.calendar.post.assert_not_called()
+
+            rows, _, enabled = self.say("도착 후에 먹을래")
+            self.assertTrue(enabled)
+            self.assertEqual([row[0] for row in rows], ["이동", "식사", "일정"])
+            self.assertEqual(rows[1][2:], ["12-04 13:00", "12-04 13:30", "12-04 12:50"])
+            self.assertEqual(rows[2][2:4], ["12-04 13:30", "12-04 15:00"])
+            draft = self.state["draft"]
+
+            _, _, enabled = self.say("방문 60분으로 바꿔줘")
+            self.assertFalse(enabled)
+            edited, _, enabled = self.say("네")
+            self.assertEqual(edited[:2], rows[:2])
+            self.assertEqual(edited[2][3], "12-04 14:30")
+            self.assertEqual(self.state["draft"].model_dump(exclude={"visit_minutes"}),
+                             draft.model_dump(exclude={"visit_minutes"}))
+            self.assertEqual(post.call_count, 2)
+            self.assertTrue(enabled)
+            self.say("이동 알림만 20분 전으로 바꿔줘")
+            updated, _, enabled = self.say("네")
+            self.assertEqual(updated[0][:-1], edited[0][:-1])
+            self.assertEqual(updated[0][-1], "12-04 11:40")
+            self.assertEqual(updated[1:], edited[1:])
+            self.assertTrue(enabled)
+            self.calendar.post.assert_not_called()
+
+            _, _, enabled = self.say("이대로 등록해줘")
+            self.assertTrue(self.state["saved"])
+            self.assertFalse(enabled)
+            self.assertEqual(self.calendar.post.call_count, 3)
+            self.say("이대로 등록해줘")
+            self.assertIn("이미", self.state["reply"])
+            self.confirm(self.history, self.state)
+            self.assertEqual(self.calendar.post.call_count, 3)
+
+    def test_failed_route_keeps_draft_and_waits_for_manual_duration_and_button(self):
+        with patch("requests.post", return_value=response({"routes": []})) as post:
+            self.museum_arrival()
+            rows, details, enabled = self.say("오산에서 대중교통으로 갈 거야")
+            self.assertFalse(enabled)
+            self.assertEqual(rows, [])
+            self.assertIn("Google 지도에서 경로 확인", details)
+            self.assertIn("경로를 확인할 수 없어요", self.state["reply"])
+            self.assertIsNone(self.state["draft"].manual_minutes)
+            self.assertIsNone(self.state["plan"])
+            self.say("이대로 등록해줘")
+            self.confirm(self.history, self.state)
+            self.calendar.get.assert_not_called()
+            self.calendar.post.assert_not_called()
+
+            rows, details, enabled = self.say("1시간 10분 걸려")
+            self.assertIn("70분 · 사용자 입력", details)
+            self.assertEqual(rows[0][2:], ["12-04 11:50", "12-04 13:00", "12-04 11:40"])
+            self.assertFalse(enabled)
+            rows, _, enabled = self.say("출발 전에 밥 먹을래")
+            self.assertTrue(enabled)
+            self.assertEqual([row[0] for row in rows], ["식사", "이동", "일정"])
+            self.assertEqual(rows[0][2:4], ["12-04 11:20", "12-04 11:50"])
+            self.assertEqual(rows[2][2], "12-04 13:00")
+            self.assertEqual(post.call_count, 1)
+            self.calendar.post.assert_not_called()
+
+            _, self.history, self.state, _, _, _, _ = self.confirm(self.history, self.state)
+            self.assertTrue(self.state["saved"])
+            self.assertEqual(self.calendar.post.call_count, 3)
+
+    def test_departure_time_does_not_answer_arrival_period_and_mode_does_not_fill_origin(self):
+        self.say("나 국립중앙박물관 가려고")
+        self.say("오전 9시에 출발할 수 있어. 내일 한 시까지 도착해야 해.")
+        self.assertEqual(self.state["pending"], "arrival_period")
+        self.assertIsNone(self.state["draft"].start)
+        self.assertIsNone(self.state["draft"].arrival_target)
+        self.say("대중교통으로 갈 거야")
+        self.assertEqual(self.state["pending"], "arrival_period")
+        self.say("오후야")
+        self.say("대중교통으로 갈 거야")
+        self.assertEqual(self.state["draft"].travel, "TRANSIT")
+        self.assertIsNone(self.state["draft"].origin)
+        self.assertEqual(self.state["pending"], "origin")
+
+    def test_chat_archive_operations_wait_for_approval(self):
+        from app import build_app
+
+        settings = Settings()
+        workflow = create_workflow(settings, clock=lambda: NOW)
+
+        async def build_demo():
+            return build_app(settings)
+
+        with TemporaryDirectory() as directory:
+            store = DraftStore(Path(directory) / "test.sqlite3", protect=lambda payload, encrypt: payload)
+            with patch("app.create_workflow", return_value=workflow), patch("app.DraftStore", return_value=store), \
+                    patch("app.LocalSetup") as setup, patch("app.allowed_request", return_value=True):
+                setup.return_value.enabled = True
+                setup.return_value.revision = 0
+                setup.return_value.current.return_value = settings
+                setup.return_value.status.return_value = ""
+                demo = asyncio.run(build_demo())
+                self.message = next(fn.fn for fn in demo.fns.values() if fn.api_name == "message")
+                self.say("내일 오전 7시에 일어날 거니까 알람 맞춰줘")
+                self.say("초안 저장해줘")
+                self.assertFalse(store.list())
+                self.say("네")
+                self.assertEqual(len(store.list()), 1)
+                self.say("보류해줘")
+                self.say("저장한 기상 알림 불러와줘")
+                self.assertIsNone(self.state["draft"].title)
+                self.say("아니요")
+                self.assertIsNone(self.state["draft"].title)
+                self.say("저장한 기상 알림 불러와줘")
+                self.say("네")
+                self.assertEqual(self.state["draft"].title, "기상 알림")
+                self.say("저장한 기상 알림 삭제해줘")
+                self.assertEqual(len(store.list()), 1)
+                self.say("네")
+                self.assertFalse(store.list())
 
 
 if __name__ == "__main__":
