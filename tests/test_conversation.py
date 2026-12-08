@@ -39,9 +39,11 @@ class ConversationRegressionTests(unittest.TestCase):
         return self.say("대중교통")
 
     def test_direct_trip_reaches_manual_duration_and_preserves_grounded_fields(self):
+        self.model.return_value = (None, "", ["Ollama 응답"], [])
         trip = self.say("내일 국중박 가려고")
         self.assertEqual((trip.date, trip.basis, trip.destination), (date(2026, 12, 4), "travel", "국립중앙박물관"))
         self.assertEqual(self.state["pending"], "basis")
+        self.assertEqual(self.state["trace"][:2], ["Ollama 응답", "규칙으로 입력 보완"])
         trip = self.say("한 시까지")
         self.assertIsNone(trip.arrival_target)
         self.assertEqual(self.state["pending"], "arrival_period")
@@ -52,10 +54,10 @@ class ConversationRegressionTests(unittest.TestCase):
         trip = self.say("한 2시간 걸려")
         self.assertEqual((trip.origin, trip.manual_minutes, trip.arrival_target), ("오산", 120, time(13)))
         self.assertEqual(self.state["travel_preview"].route.source, "사용자 입력")
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_count, 6)
 
     def test_arrival_basis_and_ambiguous_time_answer_keep_the_active_trip(self):
-        self.model.return_value = ({"intent": "new", "kind": "movement", "title": "서울행", "destination": "서울"}, "", [], [])
+        self.model.return_value = ({"intent": "new", "kind": "movement", "title": "서울행", "destination": "", "travel": ""}, "", [], [])
         trip = self.say("야 나 서울갈려고")
         self.assertEqual(self.state["pending"], "basis")
         request = ollama_request({**self.state, "text": "도착으로 1시까지"}, trip, NOW, Settings())
@@ -72,7 +74,8 @@ class ConversationRegressionTests(unittest.TestCase):
                 self.assertFalse(self.state.get("paused_drafts"))
         self.assertEqual(self.say("오후").arrival_target, time(13))
         self.assertEqual(self.state["pending"], "date")
-        self.model.assert_called_once()
+        self.assertEqual(self.model.call_count, 4)
+        self.assertEqual(self.model.call_args_list[1].args[0]["pending"], "basis")
 
     def test_arrive_by_trip_uses_calculated_departure_as_the_alarm(self):
         self.say("내일 알람 맞춰줘")
@@ -94,7 +97,6 @@ class ConversationRegressionTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual((entries[0].start.time(), entries[0].end.time(), entries[0].notify_at.time()),
                          (time(13), time(14), time(13)))
-        self.model.assert_not_called()
 
     def test_timed_presentation_survives_a_movement_only_tool_call(self):
         self.model.return_value = ({
@@ -130,7 +132,6 @@ class ConversationRegressionTests(unittest.TestCase):
         self.assertIsNone(journey.notify_at)
         self.assertEqual(arrival_alarm.notify_at, journey.end)
         self.assertEqual(arrival_alarm.start.time(), time(11, 45))
-        self.model.assert_not_called()
 
     def test_model_cannot_switch_topics_from_a_followup_without_grounded_evidence(self):
         trip = self.say("내일 국중박 가려고")
@@ -138,6 +139,21 @@ class ConversationRegressionTests(unittest.TestCase):
         self.assertEqual(self.say("저녁쯤"), trip)
         self.assertFalse(self.state.get("paused_drafts"))
         self.assertIn("별도 일정", self.state["reply"])
+
+    def test_model_opens_a_new_topic_from_an_explicit_activity(self):
+        trip = self.say("야 나 서울갈려고")
+        self.model.reset_mock()
+        self.model.return_value = ({"intent": "new", "kind": "activity", "title": "기타 레슨",
+                                    "topic_evidence": "기타 레슨을 받을래"}, "", [], [])
+
+        lesson = self.say("금요일에 기타 레슨을 받을래")
+
+        self.assertEqual((lesson.title, lesson.date, lesson.travel), ("기타 레슨", date(2026, 12, 4), "NONE"))
+        self.assertEqual(self.state["paused_drafts"][0]["draft"], trip)
+        self.assertEqual(self.model.call_count, 2)
+        self.assertEqual(self.model.call_args_list[0].args[1], trip)
+        self.assertIsNone(self.model.call_args.args[1].title)
+        self.assertEqual(self.model.call_args.args[0], {"text": "금요일에 기타 레슨을 받을래"})
 
     def test_correction_does_not_mutate_destination_or_keep_stale_route_duration(self):
         self.museum()
@@ -153,7 +169,7 @@ class ConversationRegressionTests(unittest.TestCase):
         corrected = self.say("네")
         self.assertEqual((corrected.origin, corrected.destination), ("수원", "국립중앙박물관"))
         self.assertIsNone(self.state["plan"])
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_args.args[0]["text"], "평택 말고 수원으로 바꿔줘")
 
     def test_three_drafts_survive_and_model_does_not_receive_old_context_on_switch(self):
         self.museum()
@@ -221,7 +237,6 @@ class ConversationRegressionTests(unittest.TestCase):
             self.assertNotIn("이동 수단", self.state["reply"])
             self.assertIsNone(self.state["plan"])
         self.assertEqual(self.state["paused_drafts"][0]["draft"], trip)
-        self.model.assert_not_called()
         self.calendar.assert_not_called()
 
     def test_valid_alarm_only_has_no_fabricated_work_period_or_early_notification(self):
@@ -280,7 +295,6 @@ class ConversationRegressionTests(unittest.TestCase):
         self.say("두 시간")
         self.assertEqual([entry.kind for entry in self.state["plan"].entries][-2:], ["일정", "제출"])
         self.assertEqual(self.state["plan"].entries[-1].start, draft.submission_at())
-        self.model.assert_not_called()
 
     def test_asking_for_midnight_period_does_not_apply_bare_zero_to_either_date(self):
         self.say("금요일까지 보고서 작성해야 해")
@@ -395,7 +409,6 @@ class ConversationRegressionTests(unittest.TestCase):
         self.assertEqual((appointment.end.time(), movement.start.time(), movement.end.time()), (time(4), time(5), time(5, 45)))
         self.say("이동시간은?")
         self.assertIn("45분", self.state["reply"])
-        self.model.assert_called_once()
 
     def test_unknown_end_can_be_deferred_and_early_same_day_end_does_not_overwrite_draft(self):
         self.model.return_value = ({"intent": "new", "kind": "activity", "title": "술약속", "group": True}, "", [], [])
@@ -413,7 +426,6 @@ class ConversationRegressionTests(unittest.TestCase):
         self.assertIn("약속 종료인지", self.state["reply"])
         draft = self.say("약속 종료 다음날 오전 4시")
         self.assertEqual((draft.end, draft.end_date, draft.end_unknown), (time(4), date(2026, 12, 6), False))
-        self.model.assert_called_once()
 
     def test_duration_parser_rejects_ambiguous_and_unrelated_number(self):
         self.assertEqual(manual_duration("한 두 시간 걸려", "manual_minutes"), None)

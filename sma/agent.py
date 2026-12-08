@@ -741,7 +741,8 @@ def grounded_patch(draft: Draft, raw: dict, text: str, now: datetime, pending: s
             patch.pop(key)
         if draft.travel == "NONE" and academic_task(draft, text) and not re.search(r"출발지|도착지|목적지", text):
             patch.pop(key, None)
-    if mode := patch.get("travel"):
+    if "travel" in patch:
+        mode = patch["travel"]
         if not isinstance(mode, str) or not travel_mentioned(mode, text):
             patch.pop("travel")
     if (duration := manual_duration(text, pending)) is not None:
@@ -983,10 +984,10 @@ def local_update(draft: Draft, text: str, now: datetime, pending: str | None) ->
 def create_workflow(settings: Settings, clock=lambda: datetime.now(KST)):
     local_calendar = GoogleCalendar(settings)
 
-    def clarify_unchanged(state: State, draft: Draft, guidance: str, trace: list[str], turn: list[dict]):
+    def clarify_unchanged(state: State, draft: Draft, guidance: str, trace: list[str], turn: list[dict], *, topic=False):
         pending = state.get("pending")
         attempts = state.get("unresolved_turns", 0) + 1
-        example = RETRY_EXAMPLES.get(pending)
+        example = None if topic else RETRY_EXAMPLES.get(pending)
         if pending and attempts >= 3:
             guidance = "이 항목은 미정으로 두었어요. 결정되면 이어서 반영할게요."
         elif pending and attempts == 2:
@@ -1000,7 +1001,7 @@ def create_workflow(settings: Settings, clock=lambda: datetime.now(KST)):
             if pending == "task_schedule" and (due := draft.due_at()):
                 prefix = f"마감은 {due:%m월 %d일 %H:%M}으로 잡혀 있어요. 이제 작업을 시작할 때를 정할 차례예요."
             guidance = f"{prefix} {example}처럼 답해 주세요."
-        elif draft.pending_clock and pending in {"start_period", "end_period"}:
+        elif not topic and draft.pending_clock and pending in {"start_period", "end_period"}:
             guidance = f"{draft.pending_clock.clock.hour}시는 확인했어요. ‘오전’이나 ‘오후’ 중 어느 쪽인가요?"
         elif pending and state.get("reply") == guidance:
             guidance = "이번 답으로는 그 항목이 아직 불분명해요. 현재 일정에 어떻게 반영할지 조금 더 구체적으로 알려주세요."
@@ -1029,9 +1030,17 @@ def create_workflow(settings: Settings, clock=lambda: datetime.now(KST)):
         if not switching and state.get("retry_lookup") and re.fullmatch(r"다시\s*(?:조회|계산|시도)(?:해\s*줘|해)?[.! ]*", text):
             return {"ready": True, "now": now, "plan": None, "calendar_checked": False,
                     "trace": ["조회 다시 시도"]}
-        model_text, trace, turn = "", [], []
+        fields, model_text, turn = None, "", []
+        trace = ["별도 일정으로 분리"] if switching else []
+        model_failure = None
         try:
-            fields = None
+            fields, model_text, model_trace, turn = read_ollama(effective, draft, now, settings)
+            trace.extend(model_trace)
+        except UserError as error:
+            model_failure = error
+            trace.append("Ollama 해석 실패")
+
+        try:
             patch = movement_update(draft, text, now, pending) or alarm_update(draft, text, now)
             if not patch:
                 patch = task_update(draft, text, now, pending) or place_correction(draft, text)
@@ -1045,38 +1054,50 @@ def create_workflow(settings: Settings, clock=lambda: datetime.now(KST)):
                 patch = contextual_patch(draft, {}, {}, text, now, pending)
             if not patch and pending == "followup" and (_SKIP.fullmatch(text) or _NEGATIVE.fullmatch(text)):
                 patch = {"followup_reviewed": True}
-            if switching:
-                trace.append("별도 일정으로 분리")
-            if patch and (draft.title or patch.get("title") or "basis" not in patch):
-                trace.append("입력값 바로 반영")
-            else:
-                compact = _COMPACT_MOVEMENT.fullmatch(text) if not draft.title else None
-                try:
-                    fields, model_text, model_trace, turn = read_ollama(effective, draft, now, settings)
-                    trace.extend(model_trace)
-                except UserError:
-                    if not patch and not compact and not (switching and event_kind(text)):
-                        raise
-                    fields = None
-                if fields and fields.get("intent") == "unclear" and not compact:
-                    return clarify_unchanged(effective, draft, "지금 초안에 정보를 추가하려는 건가요, 별도 일정을 시작하려는 건가요?",
-                                             trace, turn)
-                if fields and fields.get("intent") == "new" and draft.title and not _EDIT_INTENT.search(text):
-                    evidence = fields.get("topic_evidence")
-                    if pending and (not isinstance(evidence, str) or len(evidence.strip()) < 4 or evidence.strip() not in text):
-                        return {"reply": f"‘{draft.title}’ 질문에 대한 답인가요, 별도 일정인가요?",
-                                "ready": False, "trace": trace}
-                    return extract({**state, "text": f"새 일정: {text}"})
-                if fields and fields.get("intent") == "followup" and draft.title and state.get("step", 0) == 0:
-                    return {"ready": False, "trace": trace, "followup_text": text}
-                patch = {**grounded_patch(draft, fields or {}, text, now, pending), **patch}
-                if compact:
-                    place = compact["place"].removesuffix("에")
-                    if not isinstance(patch.get("title"), str) or place not in patch["title"]:
-                        patch["title"] = f"{place} 이동"
-                    patch.setdefault("destination", place)
-                if fields is None and patch:
-                    trace.append("명시된 날짜·시각과 정보 반영")
+            compact = _COMPACT_MOVEMENT.fullmatch(text) if not draft.title else None
+            if model_failure and not patch and not compact and not (switching and event_kind(text)):
+                raise model_failure
+
+            interpretation = fields or {}
+            intent = interpretation.get("intent")
+            if not isinstance(intent, str):
+                intent = None
+            if intent == "unclear" and not patch and not compact:
+                guidance = model_text or ("지금 초안에 정보를 추가하려는 건가요, 별도 일정을 시작하려는 건가요?"
+                                          if draft.title else "어떤 일정을 계획하려는지 조금 더 알려주세요.")
+                return clarify_unchanged(effective, draft, guidance, trace, turn, topic=True)
+            if not patch and intent == "new" and draft.title and not _EDIT_INTENT.search(text):
+                evidence = interpretation.get("topic_evidence")
+                if not isinstance(evidence, str) or len(evidence.strip()) < 4 or evidence.strip() not in text:
+                    return clarify_unchanged(effective, draft, f"‘{draft.title}’ 질문에 대한 답인가요, 별도 일정인가요?",
+                                             trace, turn, topic=True)
+                return extract({**state, "text": f"새 일정: {text}"})
+            if not patch and intent == "followup" and draft.title and not state.get("step", 0):
+                return {"ready": False, "trace": trace, "followup_text": text}
+
+            # A resolved answer stays with the current draft even if the model mislabels it.
+            if patch and (intent in {"unclear", "followup"} or (draft.title and intent == "new")):
+                interpretation = {}
+            if patch.get("alarm_only"):
+                interpretation = {}
+            model_patch = grounded_patch(draft, interpretation, text, now, pending) if interpretation or not patch else {}
+            for mentioned, other in (("origin", "destination"), ("destination", "origin")):
+                if mentioned in patch and other not in patch and patch[mentioned] == model_patch.get(other):
+                    model_patch.pop(other, None)
+            if {"due_date", "due_time", "due_midnight_ambiguous", "task_reminder_date", "task_reminder_time",
+                    "submission_offset_minutes", "start_unknown", "pending_clock", "unassigned_time",
+                    "ambiguous_unassigned"} & patch.keys():
+                # These expressions already have a scheduling role. Keep them out of other date/time slots.
+                for key in ("date", "start", "end", "end_date"):
+                    model_patch.pop(key, None)
+            patch = {**model_patch, **patch}
+            if compact:
+                place = compact["place"].removesuffix("에")
+                if not isinstance(patch.get("title"), str) or place not in patch["title"]:
+                    patch["title"] = f"{place} 이동"
+                patch.setdefault("destination", place)
+            if patch:
+                trace.append("규칙으로 입력 보완" if not interpretation else "입력 근거 검증")
             if switching and not patch.get("title"):
                 kind = event_kind(text)
                 if kind:
@@ -1085,7 +1106,8 @@ def create_workflow(settings: Settings, clock=lambda: datetime.now(KST)):
                 elif not patch:
                     return {"reply": "새 일정의 이름이나 내용을 조금만 더 알려주세요. 이전 초안은 그대로예요.",
                             "ready": False, "trace": trace}
-            patch = contextual_patch(draft, patch, fields or {}, text, now, pending) if patch else patch
+            if patch:
+                patch = contextual_patch(draft, patch, interpretation, text, now, pending)
             if not patch:
                 missing = draft.missing()
                 if pending == "manual_minutes":

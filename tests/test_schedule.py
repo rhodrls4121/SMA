@@ -49,7 +49,8 @@ class ScheduleTests(unittest.TestCase):
         fake_session.get.return_value = response({"items": []})
         fake_session.post.return_value = response({"htmlLink": "https://www.google.com/calendar/event"})
         with patch("requests.post", side_effect=[
-            tool_reply(initial), tool_reply({"origin": "오산역", "destination": "수원역"}), route
+            tool_reply(initial), tool_reply({"intent": "answer", "basis": "arrival"}),
+            tool_reply({"origin": "오산역", "destination": "수원역"}), route, tool_reply({"intent": "answer"}),
         ]) as http_post, patch.object(GoogleCalendar, "session", return_value=fake_session):
             state = app.invoke({"action": "message", "text": "내일 14:00~15:00 팀 발표, 대중교통으로 가. 준비도 필요해"})
             self.assertIn("출발", state["reply"])
@@ -65,7 +66,7 @@ class ScheduleTests(unittest.TestCase):
             travel = state["plan"].entries[2]
             self.assertEqual(travel.start.strftime("%H:%M"), "13:11")
             self.assertEqual(travel.notify_at.strftime("%H:%M"), "13:01")
-            self.assertEqual(http_post.call_args.kwargs["json"]["arrivalTime"], "2026-12-04T04:50:00Z")
+            self.assertEqual(http_post.call_args_list[-2].kwargs["json"]["arrivalTime"], "2026-12-04T04:50:00Z")
             self.assertEqual(fake_session.post.call_count, 0)
 
             saved = app.invoke({**state, "action": "confirm"})
@@ -135,11 +136,23 @@ class ScheduleTests(unittest.TestCase):
         self.assertIn("응답 시간이", state["reply"])
         self.assertIsNone(state["plan"])
 
+    def test_ollama_timeout_still_keeps_a_clear_appointment_answer(self):
+        app = create_workflow(Settings(), clock=lambda: NOW)
+        trip = Draft(title="서울행", basis="travel", destination="서울", movement_only=True)
+        with patch("requests.post", side_effect=Timeout()) as post:
+            state = app.invoke({"action": "message", "text": "도착으로 1시까지", "draft": trip, "pending": "basis"})
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(state["draft"].title, "서울행")
+        self.assertEqual(state["draft"].ambiguous_arrival, time(1))
+        self.assertIsNone(state["draft"].arrival_target)
+        self.assertEqual(state["pending"], "arrival_period")
+
     def test_friday_trip_keeps_partial_draft_and_accepts_spoken_correction(self):
         app = create_workflow(Settings(), clock=lambda: NOW)
         with patch("requests.post", side_effect=[
             tool_reply({"title": "본가 이동", "date": "2026-11-27", "start": "06:00", "basis": "event"}),
             response({"message": {"content": "언제 출발하나요?"}}),
+            tool_reply({"intent": "answer", "basis": "departure", "start": "18:00"}),
         ]) as call:
             state = app.invoke({"action": "message", "text": "나 금요일에 본가내려가"})
             self.assertEqual(state["draft"].date, date(2026, 12, 4))
@@ -158,7 +171,7 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(later["draft"].start, time(18))
             self.assertIsNone(later["draft"].end)
             self.assertIn("교통수단", later["reply"])
-            self.assertEqual(call.call_count, 1)
+            self.assertEqual(call.call_count, 3)
 
     def test_task_proposal_and_edit_before_dates_or_lookup(self):
         app = create_workflow(Settings(), clock=lambda: NOW)
@@ -279,9 +292,9 @@ class MuseumTripTests(unittest.TestCase):
 
     def test_museum_turns_update_gradio_preview_and_text_confirmation_is_idempotent(self):
         route = response({"routes": [{"duration": "3600s"}]})
-        with patch("requests.post", side_effect=[
-            response({"message": {"content": "어떤 일정이나 할 일을 계획할까요?"}}), route,
-        ]) as post:
+        ollama = MagicMock(return_value=response({"message": {"content": "어떤 일정이나 할 일을 계획할까요?"}}))
+        maps = MagicMock(return_value=route)
+        with patch("requests.post", side_effect=lambda url, **params: (maps if url == ROUTES_API else ollama)(**params)):
             _, details, enabled = self.say("나 국립중앙박물관 가려고")
             self.assertIn("**국립중앙박물관 방문**", details)
             self.assertEqual(self.state["draft"].destination, "국립중앙박물관")
@@ -304,7 +317,7 @@ class MuseumTripTests(unittest.TestCase):
             self.assertFalse(enabled)
 
             self.say("지금까지 무슨 계획이야?")
-            messages = post.call_args.kwargs["json"]["messages"]
+            messages = ollama.call_args.kwargs["json"]["messages"]
             context = json.loads(messages[0]["content"].splitlines()[-1])
             self.assertEqual(context["초안"]["destination"], "국립중앙박물관")
             self.assertEqual(context["초안"]["arrival_target"], "13:00:00")
@@ -313,11 +326,11 @@ class MuseumTripTests(unittest.TestCase):
             self.assertIn("어디에서 출발하나요?", self.state["reply"])
 
             rows, details, enabled = self.say("오산에서 대중교통으로 갈 거야")
-            self.assertEqual(post.call_args.args[0], ROUTES_API)
-            self.assertEqual(post.call_args.kwargs["json"]["arrivalTime"], "2026-12-04T04:00:00Z")
-            self.assertEqual(post.call_args.kwargs["json"]["origin"]["address"], "오산")
-            self.assertEqual(post.call_args.kwargs["json"]["destination"]["address"], "국립중앙박물관")
-            self.assertEqual(post.call_args.kwargs["json"]["travelMode"], "TRANSIT")
+            route_request = maps.call_args.kwargs["json"]
+            self.assertEqual(route_request["arrivalTime"], "2026-12-04T04:00:00Z")
+            self.assertEqual(route_request["origin"]["address"], "오산")
+            self.assertEqual(route_request["destination"]["address"], "국립중앙박물관")
+            self.assertEqual(route_request["travelMode"], "TRANSIT")
             self.assertIn("오산 → 국립중앙박물관", details)
             self.assertIn("**교통수단** 대중교통", details)
             self.assertIn("이동이 식사 시간과 겹쳐요", self.state["reply"])
@@ -341,7 +354,7 @@ class MuseumTripTests(unittest.TestCase):
             self.assertEqual(edited[2][3], "12-04 14:30")
             self.assertEqual(self.state["draft"].model_dump(exclude={"visit_minutes"}),
                              draft.model_dump(exclude={"visit_minutes"}))
-            self.assertEqual(post.call_count, 2)
+            self.assertEqual(maps.call_count, 1)
             self.assertTrue(enabled)
             self.say("이동 알림만 20분 전으로 바꿔줘")
             updated, _, enabled = self.say("네")
@@ -361,7 +374,8 @@ class MuseumTripTests(unittest.TestCase):
             self.assertEqual(self.calendar.post.call_count, 3)
 
     def test_failed_route_keeps_draft_and_waits_for_manual_duration_and_button(self):
-        with patch("requests.post", return_value=response({"routes": []})) as post:
+        with patch("sma.agent.read_ollama", return_value=(None, "", [], [])), \
+                patch("requests.post", return_value=response({"routes": []})) as post:
             self.museum_arrival()
             rows, details, enabled = self.say("오산에서 대중교통으로 갈 거야")
             self.assertFalse(enabled)
@@ -391,7 +405,8 @@ class MuseumTripTests(unittest.TestCase):
             self.assertTrue(self.state["saved"])
             self.assertEqual(self.calendar.post.call_count, 3)
 
-    def test_departure_time_does_not_answer_arrival_period_and_mode_does_not_fill_origin(self):
+    @patch("sma.agent.read_ollama", return_value=(None, "", [], []))
+    def test_departure_time_does_not_answer_arrival_period_and_mode_does_not_fill_origin(self, _ollama):
         self.say("나 국립중앙박물관 가려고")
         self.say("오전 9시에 출발할 수 있어. 내일 한 시까지 도착해야 해.")
         self.assertEqual(self.state["pending"], "arrival_period")
