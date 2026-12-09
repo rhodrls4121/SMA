@@ -2,8 +2,9 @@
 setlocal
 cd /d "%~dp0"
 set "SMA_PYTHON=.venv\Scripts\python.exe"
+if exist "runtime\python.exe" set "SMA_PYTHON=runtime\python.exe"
 if not exist "%SMA_PYTHON%" (
-    echo Python environment missing. Follow the Windows setup in README.md.
+    echo Python environment missing. Use the Windows portable ZIP or follow the source setup in README.md.
     pause
     exit /b 1
 )

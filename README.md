@@ -8,14 +8,22 @@ SMA(Schedule Management Agent)는 이동, 과제, 약속처럼 여러 조건이 
 
 ## 설치 및 실행 방법
 
-Python 3.12와 인터넷 연결이 필요하다. 일정 대화에는 Groq API의 **GPT-OSS 20B**를 사용한다. ZIP으로 내려받았다면 압축을 푼 SMA 폴더에서 가상 환경 설정부터 진행한다.
+일정 대화에는 인터넷 연결과 Groq API의 **GPT-OSS 20B**를 사용한다.
 
-### Windows PowerShell
+### Windows 64비트 실행용 ZIP
+
+[Windows 64비트 실행용 ZIP 다운로드](https://drive.google.com/file/d/1FQ7YRsDdCs-RpqP_KvMr_wl_CmaY23Pn/view)
+
+실행용 ZIP을 모두 압축 해제한 뒤 SMA 폴더의 `run-sma.cmd`를 실행한다. Python과 필요한 패키지가 ZIP의 `runtime` 폴더에 포함된다. 앱 화면에서 필요한 키를 입력한다.
+
+### Windows 소스 코드로 실행
+
+Python 3.12를 설치한다. PowerShell에서 `python --version`이 3.12를 표시하는지 확인한 뒤 다음 명령을 실행한다.
 
 ```powershell
 git clone https://github.com/rhodrls4121/SMA.git
 cd SMA
-py -3.12 -m venv .venv
+python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\run-sma.cmd
 ```
