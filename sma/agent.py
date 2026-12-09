@@ -19,6 +19,8 @@ SAMPLE_REQUEST = "내일 14:00~15:00 팀 발표. 대중교통으로 갈 거고 �
 SAMPLE_ROUTE = "출발지: 오산역 / 목적지: 수원역"
 TOOL_NAME = "update_schedule_draft"
 PROMPT_PATH = ROOT / "prompts" / "schedule_agent.txt"
+GROQ_PROMPT_PATH = ROOT / "prompts" / "schedule_agent_groq.txt"
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 TRAVEL_WORDS = {
     "TRANSIT": ("대중교통", "버스", "기차", "열차", "지하철", "전철", "ktx", "srt"),
@@ -53,12 +55,17 @@ TOOL_SCHEMA = {
         "kind": {"type": "string", "enum": ["activity", "movement", "destination_activity", "alarm"]},
         "complex_plan": {"type": "boolean"},
         "group": {"type": "boolean"},
-        **{key: {"type": "string"} for key in ("title", "date", "start", "end", "origin", "destination")},
+        "title": {"type": "string", "description": "독립 일정의 구체적인 활동명. 예: 친구와 식사, 팀 발표"},
+        **{key: {"type": "string"} for key in ("date", "start", "end")},
+        "origin": {"type": "string", "description": "명시된 출발지"},
+        "destination": {"type": "string", "description": "명시된 도착지 또는 현지 활동 장소. 원문 지명으로 보낸다."},
         "end_date": {"type": "string", "description": "종료 날짜. 다음 날 종료라면 기존 시작 날짜와 다른 날짜다."},
         "arrival_target": {"type": "string", "description": "사용자가 확정한 HH:MM. '1시'처럼 오전·오후가 미정이면 이 필드를 보내지 않는다."},
         "basis": {"type": "string", "enum": ["event", "departure", "arrival"]},
         "travel": {"type": "string", "enum": list(TRAVEL_WORDS)},
         "manual_minutes": {"type": "integer"},
+        "meal": {"type": "string", "enum": ["before_departure", "after_arrival", "none"],
+                 "description": "직전에 이동이 식사 시간과 겹친다고 물었을 때 사용자가 선택한 식사 시점"},
         "arrival_buffer": {"type": "integer"},
         "reminder": {"type": "integer"},
         "tasks": {
@@ -91,6 +98,10 @@ ANSWER_CONTEXT = {
     "task_schedule": "마감과 별개인 작업 시작 날짜 또는 시각. 마감 기준 상대 시간도 답이 된다.",
     "submission": "공식 마감보다 먼저 제출할 목표 시각.",
 }
+SCHEDULE_TOOLS = [{"type": "function", "function": {
+    "name": TOOL_NAME, "description": "일정과 준비 초안에 새 정보 및 사용자가 요청한 변경을 반영",
+    "parameters": TOOL_SCHEMA,
+}}]
 RETRY_EXAMPLES = {
     "basis": "‘출발 시각 기준’ 또는 ‘도착 시각 기준’",
     "date": "‘내일’이나 ‘12월 10일’",
@@ -205,12 +216,12 @@ def draft_arguments(message: dict) -> tuple[dict | None, bool]:
     return None, False
 
 
-def ollama_request(state: State, draft: Draft, now: datetime, settings: Settings) -> dict:
+def schedule_messages(state: State, draft: Draft, now: datetime, prompt_path=PROMPT_PATH) -> list[dict]:
     text = state["text"]
     try:
-        prompt = PROMPT_PATH.read_text(encoding="utf-8").strip()
+        prompt = prompt_path.read_text(encoding="utf-8").strip()
     except OSError:
-        raise UserError("prompts/schedule_agent.txt 파일을 읽을 수 없어요. 파일이 있는지 확인해주세요.") from None
+        raise UserError(f"prompts/{prompt_path.name} 파일을 읽을 수 없어요. 파일이 있는지 확인해주세요.") from None
     clocks = list(TIME_PATTERN.finditer(text))
     times = mentioned_times(text)
     ambiguous_clock = clocks[0][0] if len(clocks) == 1 and not times and clocks[0]["korean_hour"] and (
@@ -232,27 +243,41 @@ def ollama_request(state: State, draft: Draft, now: datetime, settings: Settings
     prompt += ("\n현재 발화의 근거로 바뀌는 필드만 도구로 보내고, 기존 초안값을 다시 보낼 필요는 없다. "
                "한국어 단답은 직전 확인 항목과 함께 해석한다. 시각 힌트가 오전·오후 확인을 요구하면 시각 필드를 생략한다. "
                "초안에 없는 날짜·시각·장소를 추측하지 않는다.")
+    return [
+        {"role": "system", "content": prompt + "\n" + json.dumps(context, ensure_ascii=False)},
+        *state.get("tool_turn", []),
+        {"role": "user", "content": text},
+    ]
+
+
+def ollama_request(state: State, draft: Draft, now: datetime, settings: Settings) -> dict:
     return {
         "model": settings.model,
         "stream": False,
         "keep_alive": "10m",
-        "messages": [
-            {"role": "system", "content": prompt + "\n" + json.dumps(context, ensure_ascii=False)},
-            *state.get("tool_turn", []),
-            {"role": "user", "content": text},
-        ],
-        "tools": [{"type": "function", "function": {
-            "name": TOOL_NAME, "description": "일정과 준비 초안에 새 정보 및 사용자가 요청한 변경을 반영",
-            "parameters": TOOL_SCHEMA,
-        }}],
+        "messages": schedule_messages(state, draft, now),
+        "tools": SCHEDULE_TOOLS,
         "options": {"temperature": 0, "num_predict": 360, "num_ctx": 4096},
     }
+
+
+def schedule_response(message: dict, text: str, service: str, trace: list[str]) -> tuple[dict | None, str, list[str], list[dict]]:
+    arguments, recovered = draft_arguments(message)
+    if arguments is not None:
+        trace.append(f"{service} → {TOOL_NAME}" + (" · 텍스트 호출 복구" if recovered else ""))
+        return arguments, "", trace, [
+            {"role": "user", "content": text[:500]},
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {
+                "name": TOOL_NAME, "arguments": arguments,
+            }}]},
+        ]
+    note = str(message.get("content") or "").strip()[:450]
+    return None, "" if "<tool_call>" in note else note, trace, []
 
 
 def read_ollama(state: State, draft: Draft, now: datetime, settings: Settings) -> tuple[dict | None, str, list[str], list[dict]]:
     started = monotonic()
     body = ollama_request(state, draft, now, settings)
-    text = state["text"]
     try:
         response = requests.post(
             settings.ollama_url + "/api/chat",
@@ -267,23 +292,67 @@ def read_ollama(state: State, draft: Draft, now: datetime, settings: Settings) -
             if isinstance(duration := payload.get(field), (int, float)) and duration >= 100_000_000:
                 trace.append(f"{label} · {duration / 1e9:.2f}초")
 
-        arguments, recovered = draft_arguments(message)
-        if arguments is not None:
-            trace.append(f"Ollama → {TOOL_NAME}" + (" · 텍스트 호출 복구" if recovered else ""))
-            return arguments, "", trace, [
-                {"role": "user", "content": text[:500]},
-                {"role": "assistant", "content": "", "tool_calls": [{"function": {
-                    "name": TOOL_NAME, "arguments": arguments,
-                }}]},
-            ]
-        note = str(message.get("content") or "").strip()[:450]
-        if "<tool_call>" in note:
-            note = ""
-        return None, note, trace, []
+        return schedule_response(message, state["text"], "Ollama", trace)
     except requests.Timeout:
         raise UserError("Ollama 응답 시간이 지났어요. 다시 보내거나 모델 설정을 확인해주세요.") from None
     except (requests.RequestException, ValueError, TypeError, AttributeError, KeyError):
         raise UserError(f"Ollama의 '{settings.model}' 모델을 호출할 수 없어요. 주소와 모델 설치를 확인해주세요.") from None
+
+
+def groq_request(state: State, draft: Draft, now: datetime, settings: Settings) -> dict:
+    messages = schedule_messages(state, draft, now, GROQ_PROMPT_PATH)
+    history = messages[1:-1]
+    messages[1:-1] = []
+    if len(history) == 3 and history[-1]["role"] == "tool":
+        user, assistant, result = history
+        previous = assistant["tool_calls"][0]["function"]
+        call_id = "call_sma_previous"
+        messages[1:1] = [user, {"role": "assistant", "tool_calls": [{
+            "id": call_id, "type": "function", "function": {
+                "name": previous["name"], "arguments": json.dumps(previous["arguments"], ensure_ascii=False),
+            },
+        }]}, {"role": "tool", "tool_call_id": call_id, "content": result["content"]}]
+    return {
+        "model": settings.groq_model,
+        "messages": messages,
+        "tools": SCHEDULE_TOOLS,
+        "temperature": 0,
+        "max_completion_tokens": 640,
+        "reasoning_effort": "low",
+        "reasoning_format": "hidden",
+    }
+
+
+def read_groq(state: State, draft: Draft, now: datetime, settings: Settings) -> tuple[dict | None, str, list[str], list[dict]]:
+    if not settings.groq_api_key:
+        raise UserError("Groq 키가 없어요. 로컬 .env에 GROQ_API_KEY를 설정하고 앱을 다시 실행해 주세요.")
+    started = monotonic()
+    body = groq_request(state, draft, now, settings)
+    try:
+        response = requests.post(GROQ_CHAT_URL, json=body, timeout=30,
+                                 headers={"Authorization": f"Bearer {settings.groq_api_key}"})
+        if response.status_code == 401:
+            raise UserError("Groq가 API 키를 인증하지 못했어요. 로컬 .env의 키와 만료 여부를 확인해 주세요.")
+        if response.status_code == 429:
+            retry_after = response.headers.get("Retry-After", "")
+            wait = f"{retry_after}초 뒤에" if retry_after.isdecimal() and 0 < int(retry_after) <= 60 else "잠시 뒤에"
+            raise UserError(f"Groq 무료 사용 한도에 도달했어요. {wait} 같은 메시지를 다시 보내 주세요.")
+        response.raise_for_status()
+        payload = response.json()
+        choice = payload["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise UserError("Groq가 답을 끝까지 생성하지 못했어요. 메시지를 조금 짧게 나눠 보내 주세요.")
+        trace = [f"Groq 응답 · {monotonic() - started:.2f}초"]
+        usage = payload.get("usage") or {}
+        if "prompt_tokens" in usage and "completion_tokens" in usage:
+            trace.append(f"토큰 · 입력 {usage['prompt_tokens']} · 출력 {usage['completion_tokens']}")
+        return schedule_response(choice["message"], state["text"], "Groq", trace)
+    except requests.Timeout:
+        raise UserError("Groq 응답 시간이 지났어요. 다시 보내 주세요.") from None
+    except requests.HTTPError as error:
+        raise UserError(f"Groq가 {settings.groq_model} 요청을 처리하지 못했어요 (HTTP {error.response.status_code}).") from None
+    except (requests.RequestException, ValueError, TypeError, AttributeError, KeyError, IndexError):
+        raise UserError("Groq의 응답을 읽을 수 없어요. 인터넷 연결을 확인하고 다시 보내 주세요.") from None
 
 
 def with_tool_result(state: State, feedback: str, status: str) -> dict:
@@ -414,6 +483,10 @@ def direct_visit(text: str, now: datetime) -> dict:
 _WORK_KIND = re.compile(r"등록금|납부|과제|팀플|숙제|리포트|보고서")
 _PAYMENT_KINDS = {"등록금", "납부"}
 _MIDNIGHT = re.compile(r"자정|날(?:짜|이)?\s*바뀔\s*때|날(?:짜|이)?\s*바뀌는\s*(?:때|시각)|다음\s*날로\s*넘어갈\s*때")
+_MIDNIGHT_EDGE = re.compile(
+    r"(?:그\s*날|당일)\s*(?:시작(?:\s*[,·:]?\s*00:00)?|(?P<end>끝)(?:\s*[,·:]?\s*24\s*(?:시|:00))?)"
+    r"(?:이요|이야|이에요|예요|야|요|으로)?[.! ]*"
+)
 _RELATIVE_NUMBER = {"한": 1, "두": 2, "세": 3, "네": 4, "하루": 1, "이틀": 2, "사흘": 3, "나흘": 4}
 _WORK_OFFSET = re.compile(r"(?:(?P<days>하루|이틀|사흘|나흘)|(?P<number>\d{1,4}|한|두|세|네)\s*(?P<unit>일|시간|분))\s*전")
 _SUBMISSION = re.compile(r"제출|올려|올릴|업로드")
@@ -648,12 +721,12 @@ def task_update(draft: Draft, text: str, now: datetime, pending: str | None) -> 
         if (not _START_UNKNOWN.search(text) and
                 re.fullmatch(r"(?:마감\s*)?(?:시각|시간)?\s*(?:은|는)?\s*(?:(?:잘|아직)\s*)?(?:몰라(?:요)?|없어(?:요)?|안\s*나왔어)[.!]?", text)):
             patch.update(due_time_unknown=True, due_midnight_ambiguous=False)
-        elif draft.due_date and pending == "deadline_midnight" and (edge := re.fullmatch(r"(?:그날|당일)\s*(시작|끝)(?:이요|이야|이에요|으로)?[.! ]*", text)):
-            patch.update(due_date=draft.due_date + timedelta(days=int(edge[1] == "끝")), due_time="00:00",
+        elif draft.due_date and pending == "deadline_midnight" and (edge := _MIDNIGHT_EDGE.fullmatch(text)):
+            patch.update(due_date=draft.due_date + timedelta(days=int(edge["end"] is not None)), due_time="00:00",
                          due_time_unknown=False, due_midnight_ambiguous=False)
         elif _MIDNIGHT.search(text):
             patch.update(due_time_unknown=False, due_midnight_ambiguous=True)
-        elif (match := TIME_PATTERN.fullmatch(text.rstrip(".!? "))) is not None:
+        elif (match := TIME_PATTERN.fullmatch(re.sub(r"(?:이야|이에요|이요|예요|야|요)$", "", text.rstrip(".!? ")))) is not None:
             patch.update(cutoff_update(match, draft.due_date, pending))
         elif not _ALARM_REQUEST.search(text) and (plain := simple_datetime_edit(text, now.date(), "start")) and plain.get("start"):
             patch.update(due_time=plain["start"], due_time_unknown=False, due_midnight_ambiguous=False)
@@ -688,6 +761,8 @@ def task_update(draft: Draft, text: str, now: datetime, pending: str | None) -> 
 def grounded_patch(draft: Draft, raw: dict, text: str, now: datetime, pending: str | None) -> dict:
     """Accept proposed tasks. Require user evidence for fields that control real scheduling."""
     patch = {key: value for key, value in raw.items() if key in Draft.model_fields and key in TOOL_SCHEMA["properties"] and value is not None}
+    if pending != "meal" or raw.get("intent") != "answer" or patch.get("meal") not in ("before_departure", "after_arrival", "none"):
+        patch.pop("meal", None)
     patch.pop("complex_plan", None)
     patch.pop("group", None)
     patch.pop("arrival_target", None)
@@ -802,7 +877,7 @@ def trip_update(draft: Draft, text: str, now: datetime, pending: str | None) -> 
     if pending == "meal" or re.search(r"밥|식사|끼니|먹", text):
         choice = re.split(r"말고|대신", text)[-1]
         before = bool(re.search(r"출발\s*전|가기\s*전", choice))
-        after = bool(re.search(r"도착\s*(?:후|뒤|해서)|가서", choice))
+        after = bool(re.search(r"도착\s*(?:후|뒤|해서|하고\s*나서)|가서", choice))
         if re.search(r"생략|안\s*먹|(?:밥|식사).*(?:빼|제외)", choice):
             patch["meal"] = "none"
         elif before != after:
@@ -896,7 +971,8 @@ def contextual_patch(draft: Draft, patch: dict, fields: dict, text: str, now: da
 
 
 def changed_fields(before: Draft, after: Draft) -> list[str]:
-    labels = {"title": "제목", "date": "날짜", "start": "시작/출발 시각", "end": "종료 시각", "end_date": "종료 날짜", "basis": "이동 기준",
+    start_label = "출발 시각" if after.basis == "departure" else "시작 시각"
+    labels = {"title": "제목", "date": "날짜", "start": start_label, "end": "종료 시각", "end_date": "종료 날짜", "basis": "이동 기준",
               "arrival_target": "도착 목표", "due_date": "마감일", "due_time": "마감 시각", "origin": "출발지",
               "submission_offset_minutes": "마감 전 제출 간격(분)",
               "destination": "목적지", "travel": "교통수단", "manual_minutes": "이동 소요 시간", "reminder": "알림 간격",
@@ -1034,11 +1110,12 @@ def create_workflow(settings: Settings, clock=lambda: datetime.now(KST)):
         trace = ["별도 일정으로 분리"] if switching else []
         model_failure = None
         try:
-            fields, model_text, model_trace, turn = read_ollama(effective, draft, now, settings)
+            read_model = read_groq if settings.llm_provider == "groq" else read_ollama
+            fields, model_text, model_trace, turn = read_model(effective, draft, now, settings)
             trace.extend(model_trace)
         except UserError as error:
             model_failure = error
-            trace.append("Ollama 해석 실패")
+            trace.append(f"{settings.llm_service} 해석 실패")
 
         try:
             patch = movement_update(draft, text, now, pending) or alarm_update(draft, text, now)
@@ -1103,7 +1180,7 @@ def create_workflow(settings: Settings, clock=lambda: datetime.now(KST)):
                 if kind:
                     patch["title"] = {"등록금": "등록금 납부", "납부": "납부", "팀플": "팀플 준비",
                                       "과제": "과제", "회의": "회의", "발표": "발표"}.get(kind, kind)
-                elif not patch:
+                else:
                     return {"reply": "새 일정의 이름이나 내용을 조금만 더 알려주세요. 이전 초안은 그대로예요.",
                             "ready": False, "trace": trace}
             if patch:
@@ -1161,6 +1238,8 @@ def create_workflow(settings: Settings, clock=lambda: datetime.now(KST)):
             return {"reply": guidance, "ready": False, "trace": trace, "plan": None, "travel_preview": None,
                     **with_tool_result({"tool_turn": turn}, guidance, "입력 검증 실패")}
         except UserError as error:
+            if error is model_failure:
+                return {"reply": str(error), "ready": False, "trace": trace}
             return {"reply": str(error), "ready": False, "trace": trace, "plan": None,
                     **with_tool_result(state, str(error), "모델 요청 실패")}
         route_details = []

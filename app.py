@@ -13,25 +13,13 @@ from sma.ical_export import calendar_text
 from sma.domain import KST, MEAL_NAMES, MODE_NAMES, WEEKDAYS, UserError
 from sma.draft_store import DraftStore, has_draft
 from sma.hosted import APP_PATH, OAUTH_PATH, HostedAuth, HostedConfig
+from sma.kakao_routes import find_place
 from sma.providers import GoogleCalendar, route_link
 from sma.local_setup import (
-    CAL_ENABLE, CAL_GUIDE, CAL_PERSONAL, MAP_DEMO, MAP_GUIDE, MAP_KEY,
-    MUSEUM, MUSEUM_ADDRESS, LocalSetup, allowed_request, map_result, museum_lookup, normalize_places,
+    KAKAO_KEY, MAP_DEMO, MAP_GUIDE, MAP_KEY,
+    MUSEUM, MUSEUM_ADDRESS, LocalSetup, allowed_request, map_result, normalize_places, place_query,
 )
-
-CSS = """
-.gradio-container { max-width: 1260px !important; }
-#masthead { padding: 20px 0 12px; border-bottom: 1px solid var(--border-color-primary); }
-#masthead h1 { margin-bottom: 6px; }
-#providers { margin: 3px 0 18px; }
-#preview { align-self: flex-start; }
-#draft-summary { padding: 12px 16px; border: 1px solid var(--border-color-primary); border-radius: 12px; }
-#draft-summary h3 { margin-top: 0; }
-#draft-summary blockquote { padding: 8px 12px; border-inline-start: 3px solid var(--color-accent); }
-#draft-summary p { margin-block: 0 8px; }
-#schedule-chat button:is([aria-label="대화 지우기"], [title="대화 지우기"], [aria-label="Clear chat"], [title="Clear chat"]) { display: none !important; }
-"""
-HEAD = '<meta name="google" content="notranslate"><script>document.documentElement.lang="ko"; document.documentElement.setAttribute("translate","no");</script>'
+from sma.ui import CSS, HEAD, build_theme
 
 EMPTY_PREVIEW = "**아직 초안이 없어요.**\n\n왼쪽에서 하고 싶은 일을 한 문장으로 말해 주세요. 필요한 건 하나씩 물어볼게요."
 DRAFT_EXAMPLES = {
@@ -103,68 +91,69 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
     def save_maps(key, request: gr.Request):
         return setup.save_key(key, request)
 
-    def connect_calendar(calendar_id, raw, request: gr.Request):
-        return setup.start_oauth(calendar_id, raw, request)
+    def connect_calendar(request: gr.Request):
+        message = setup.start_oauth(request)
+        return message, gr.update(active=setup.busy)
+
+    def watch_calendar():
+        return setup.calendar_status(), gr.update(active=setup.busy)
+
     calendar_name = "Google Calendar"
-    maps_name = "Google Maps"
-    agent_name = f"Ollama · {settings.model}"
+    kakao_routes = settings.route_provider == "kakao"
+    maps_name = "카카오맵 · 카카오모빌리티" if kakao_routes else "Google Maps"
+    agent_name = f"{settings.llm_service} · {settings.active_model}"
 
     with gr.Blocks(title="SMA 일정관리", analytics_enabled=False) as app:
-        gr.Markdown("# SMA 일정관리\n평소 말투로 시작하세요. 필요한 것만 하나씩 물어보고, 확정 전까지 캘린더에는 쓰지 않아요.", elem_id="masthead")
-        gr.Markdown(f"**{escape(agent_name)}**  ·  {calendar_name}  ·  {maps_name}  ·  한국 시간",
-                    elem_id="providers")
+        with gr.Row(elem_id="sma-header"):
+            with gr.Column(scale=1, min_width=220):
+                gr.Markdown("# SMA 일정관리\n일정과 이동을 대화로 계획하세요. 확정하면 캘린더에 등록돼요.", elem_id="masthead")
+                gr.Markdown(f"**{escape(agent_name)}** · {calendar_name} · {maps_name} · 한국 시간", elem_id="providers")
+            gr.HTML('<button type="button" id="sma-theme-button" aria-pressed="false">다크 모드</button>',
+                    elem_id="sma-theme-control", scale=0, min_width=112)
         session = gr.State({})
         if hosted:
             gr.HTML(f'<form method="post" action="{OAUTH_PATH}/logout">'
                     '<p>연결된 Google 계정의 기본 캘린더에 등록해요.</p>'
                     '<button type="submit">로그아웃</button></form>')
         if setup and setup.enabled:
-            with gr.Accordion("API 연결 설정", open=False):
-                status = gr.Markdown(setup.status())
+            with gr.Row(elem_id="sma-calendar-controls"):
+                calendar_status = gr.Markdown(setup.calendar_status())
+                authorize = gr.Button("Google로 로그인", scale=0, min_width=142, elem_id="sma-calendar-login")
+            calendar_watch = gr.Timer(value=1, active=False)
+            authorize.click(connect_calendar, None, [calendar_status, calendar_watch], api_name=False, queue=False)
+            calendar_watch.tick(watch_calendar, None, [calendar_status, calendar_watch], api_name=False, queue=False)
+            with gr.Accordion("지도 API 키", open=False):
+                map_status = gr.Markdown(setup.map_status())
                 with gr.Row():
-                    map_key = gr.Textbox(label="Google Routes API 키", type="password", max_lines=1)
+                    key_label = "카카오 REST API 키" if kakao_routes else "Google Routes API 키"
+                    map_key = gr.Textbox(label=key_label, type="password", max_lines=1)
                     save_key = gr.Button("지도 키 저장")
-                with gr.Row():
-                    calendar_id = gr.Textbox(label="테스트 캘린더 ID", type="password", max_lines=1)
-                    oauth = gr.Textbox(label="데스크톱 OAuth JSON 전체", type="password", max_lines=1)
-                authorize = gr.Button("Google Calendar 연결")
-                refresh_settings = gr.Button("상태 새로고침", size="sm")
-                setting_note = gr.Markdown(
-                    "키나 JSON은 채팅에 붙이지 마세요. 등록 정보는 이 Windows 계정에 암호화해 저장해요. "
-                    f"직접 만든 별도 테스트 캘린더의 ID와 데스크톱 앱용 JSON이 필요해요. [자세한 안내]({CAL_GUIDE})"
-                )
-            app.load(setup.status, outputs=status, api_name=False, queue=False)
-            save_key.click(save_maps, [map_key], [map_key, status, setting_note],
+                setting_note = gr.Markdown("저장한 키는 이 Windows 계정에 암호화해 보관해요.")
+            app.load(setup.map_status, outputs=map_status, api_name=False, queue=False)
+            app.load(setup.calendar_status, outputs=calendar_status, api_name=False, queue=False)
+            save_key.click(save_maps, [map_key], [map_key, map_status, setting_note],
                            api_name=False, concurrency_id="schedule")
-            authorize.click(connect_calendar, [calendar_id, oauth], [calendar_id, oauth, status, setting_note],
-                            api_name=False, concurrency_id="schedule")
-            refresh_settings.click(setup.status, outputs=status, api_name=False, queue=False)
-        with gr.Accordion("장소를 지도에서 찾기 · API 키 불필요", open=False):
-            place = gr.Textbox(label="장소 이름", placeholder="국중박")
-            place_search = gr.Button("장소 찾기")
-            place_note = gr.Markdown()
-            place_search.click(map_result, place, place_note, api_name=False)
-            place.submit(map_result, place, place_note, api_name=False)
-        with gr.Row(equal_height=False):
-            with gr.Column(scale=5, min_width=280):
-                chat = gr.Chatbot(label="일정 대화", height=380, buttons=[], render_markdown=False, elem_id="schedule-chat")
+        with gr.Row(equal_height=False, elem_id="sma-workspace"):
+            with gr.Column(scale=5, min_width=280, elem_classes="sma-panel"):
+                chat = gr.Chatbot(label="일정 대화", height="clamp(220px, 37vh, 390px)", buttons=[],
+                                  render_markdown=False, elem_id="schedule-chat")
                 message = gr.Textbox(label="일정, 할 일 또는 수정 요청", placeholder="예: 나 내일 국중박 가려고", max_lines=4)
                 with gr.Row():
-                    send = gr.Button("보내기", variant="primary")
-                    new_draft = gr.Button("새 일정")
+                    send = gr.Button("보내기", variant="primary", scale=2, min_width=96)
+                    new_draft = gr.Button("새 일정", min_width=76)
                 with gr.Accordion("전체 초기화", open=False):
                     gr.Markdown("아래 버튼을 누르면 현재 초안과 보류된 초안, 대화가 지워져요. 캘린더에 이미 저장한 일정은 그대로 남아요.")
                     gr.Markdown("이 PC 보관함에 임시저장한 초안도 그대로 남아요.")
                     reset = gr.Button("현재·보류 초안과 대화 지우기", variant="stop")
-                with gr.Accordion("입력 예시 · 눌러도 바로 전송되지 않아요", open=False):
+                with gr.Accordion("입력 예시", open=False, elem_id="sma-examples"):
                     with gr.Row():
                         example_trip = gr.Button("박물관 가기", size="sm")
                         example_task = gr.Button("등록금 챙기기", size="sm")
                     with gr.Row():
                         sample = gr.Button("발표 준비", size="sm")
                         sample_route = gr.Button("출발지·목적지 입력", size="sm")
-            with gr.Column(scale=6, min_width=280, elem_id="preview"):
-                gr.Markdown("## 일정 초안")
+            with gr.Column(scale=6, min_width=280, elem_id="preview", elem_classes="sma-panel"):
+                gr.Markdown("## 일정 초안", elem_id="sma-preview-title")
                 note = gr.Markdown(EMPTY_PREVIEW, elem_id="draft-summary")
                 table = gr.Dataframe(
                     headers=["구분", "일정", "시작", "종료", "알림"],
@@ -180,7 +169,7 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
                 )
                 ics_payload = gr.Textbox(visible=False, interactive=False)
                 if archives is not None:
-                    with gr.Accordion("이 PC의 초안 보관함", open=True):
+                    with gr.Accordion("이 PC의 초안 보관함", open=False):
                         gr.Markdown("임시저장을 누른 초안만 이 PC에 남아요. 대화나 API 키는 보관하지 않아요.")
                         with gr.Row():
                             archive_save = gr.Button("초안 임시저장")
@@ -216,7 +205,13 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
             step = result.get("step", 0)
             draft = root.followups[step - 1] if root and step else root
             pending = result.get("pending")
+            approval = result.get("approval") or result.get("archive_approval") or {}
+            approval_notice = ""
+            if approval.get("question"):
+                approval_notice = f"> **승인 대기** {plain_markdown(approval['question'])}\n> ‘네’ 또는 ‘아니요’로 답해 주세요."
             if not draft or not (draft.title or draft.date or draft.due_date or draft.tasks or draft.origin or draft.destination):
+                if approval_notice:
+                    return [], "\n\n".join(filter(None, [approval_notice, shelf_details(result)]))
                 if pending:
                     question = result.get("feedback") or result.get("reply")
                     if question:
@@ -225,8 +220,11 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
 
             title = plain_markdown(draft.title or "새 일정")
             day = f"{draft.date:%m월 %d일} {WEEKDAYS[draft.date.weekday()]}요일" if draft.date else "날짜 확인 전"
-            start_label = {"departure": "출발", "arrival": "현지 일정 시작", "event": "시작", "travel": "이동 기준 확인 전"}[draft.basis]
+            travel_label = "현지 일정 시작" if draft.activity_at_destination else "이동 기준 확인 전"
+            start_label = {"departure": "출발", "arrival": "현지 일정 시작", "event": "시작", "travel": travel_label}[draft.basis]
             timing = f" · {start_label} {draft.start:%H:%M}" if draft.start else ""
+            if draft.basis == "departure" and draft.activity_start:
+                timing += f" · 현지 일정 시작 {draft.activity_start:%H:%M}"
             if draft.end and draft.basis != "departure":
                 end_label = "방문 종료" if draft.basis == "arrival" else "종료"
                 end_day = f"{draft.end_date:%m월 %d일} " if draft.end_date and draft.end_date != draft.date else ""
@@ -263,7 +261,9 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
                 details.insert(0, "**상태: 캘린더 확인 필요** · 초안은 아직 저장하지 않았어요.")
             else:
                 details.insert(0, "**상태: 초안 작성 중**")
-            if pending and not plan:
+            if approval_notice:
+                details.insert(1, approval_notice)
+            elif pending and not plan:
                 question = result.get("feedback") or result.get("reply") or dict(draft.missing()).get(pending)
                 if question:
                     example = DRAFT_EXAMPLES.get(pending)
@@ -293,13 +293,10 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
             if not plan:
                 if pending == "manual_minutes" and draft.origin and draft.destination:
                     details.append(f"[Google 지도에서 경로 확인]({route_link(draft)})")
-                    if setup and not setup.current().maps_key:
+                    if setup and not (kakao_routes and draft.travel in {"DRIVE", "TRANSIT"}) and not setup.current().maps_key:
                         details.append(f"[시험용 지도 키]({MAP_DEMO}) · [일반 Routes 설정]({MAP_GUIDE}) · 키 없이 지도에서 본 시간을 직접 입력해도 돼요.")
-            elif not result.get("calendar_checked") and not hosted:
-                details.append(
-                    f"[개인용 캘린더 연결]({CAL_PERSONAL}) · [Calendar API 켜기]({CAL_ENABLE}) · "
-                    "연결하지 않아도 아래의 일정 파일을 받을 수 있어요."
-                )
+            elif not result.get("calendar_checked") and not hosted and setup.enabled:
+                details.append("상단의 **Google로 로그인**에서 캘린더를 연결하거나 아래에서 일정 파일을 받을 수 있어요.")
             if preview and preview.route:
                 route = preview.route
                 route_line = f"**이동** {route.minutes}분 · {route.source}"
@@ -352,27 +349,41 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
                 "기존 일정과 겹치는지, 알림이 반영됐는지 확인해 주세요. 중복 가져오기에 주의하세요."
             )
 
-        def user_reply(result):
-            reply = result["reply"]
-            if "SMA_CALENDAR_ID" in reply:
-                return ("계획을 만들었어요. Google 캘린더가 아직 연결되지 않아 직접 저장은 못 해요. "
-                        "API 연결 설정에서 연결하거나 ‘연결 없이 일정 파일(.ics) 받기’를 눌러 주세요.")
-            return reply
-
         def send_message(text, history, state, request: gr.Request = None):
             login = browser_login(state, request)
             clean = (text or "").strip()
             confirming = is_confirmation(clean)
-            if MAP_KEY.fullmatch(clean) or ("client_secret" in clean and "googleusercontent.com" in clean):
+            if re.search(r"\bgsk_[A-Za-z0-9_-]{20,}\b", clean):
+                history = [*history, {"role": "assistant", "content": "API 키는 일정 대화에 입력하지 마세요."}]
+                return outputs(state, history)
+            if MAP_KEY.fullmatch(clean) or (kakao_routes and KAKAO_KEY.fullmatch(clean)) or ("client_secret" in clean and "googleusercontent.com" in clean):
                 guidance = ("배포용 SMA는 Google 로그인으로 연결해요. 키나 비밀번호는 입력하지 마세요." if hosted
-                            else "인증 정보는 API 연결 설정에서 입력해 주세요.")
+                            else "지도 키는 ‘지도 API 키’에 입력하고, 캘린더는 상단의 ‘Google로 로그인’에서 연결해 주세요.")
                 history = [*history, {"role": "assistant", "content": guidance}]
                 return outputs(state, history)
-            if museum_lookup(clean):
-                history = [*history, {"role": "user", "content": clean},
-                           {"role": "assistant", "content": f"{MUSEUM}은 {MUSEUM_ADDRESS}에 있어요. 오른쪽에서 지도를 열 수 있어요."}]
+            if query := place_query(clean):
+                current_settings = setup.current() if setup else settings
+                if query in {"출발지", "목적지", "도착지"}:
+                    root = state.get("draft")
+                    step = state.get("step", 0)
+                    place_draft = root.followups[step - 1] if root and step else root
+                    query = getattr(place_draft, "origin" if query == "출발지" else "destination", None)
+                if not query:
+                    reply = "아직 장소가 정해지지 않았어요. 주소를 찾을 장소 이름을 말해 주세요."
+                elif query == MUSEUM:
+                    reply = f"{MUSEUM}의 주소는 {MUSEUM_ADDRESS}예요."
+                elif current_settings.route_provider == "kakao" and current_settings.kakao_rest_key:
+                    try:
+                        _, _, address = find_place(query, current_settings.kakao_rest_key)
+                        reply = f"‘{query}’의 주소는 {address}예요."
+                    except UserError as error:
+                        reply = str(error)
+                else:
+                    reply = f"오른쪽 지도 링크에서 ‘{query}’의 위치를 확인할 수 있어요."
+                history = [*history, {"role": "user", "content": clean}, {"role": "assistant", "content": reply}]
                 values = list(outputs(state, history))
-                values[4] = values[4] + "\n\n" + map_result(MUSEUM)
+                if query:
+                    values[4] += "\n\n" + map_result(query, current_settings.route_provider)
                 return tuple(values)
             if state.get("settings_revision", 0) != settings_revision():
                 state = {**state, "plan": None, "calendar_checked": False, "retry_lookup": True, "route_cache": {}}
@@ -396,7 +407,7 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
                 state = {"paused_drafts": state.get("paused_drafts", [])}
             result = invoke(state, login, action="message", text=normalize_places(clean))
             history = [*history, {"role": "user", "content": clean},
-                       {"role": "assistant", "content": user_reply(result)}]
+                       {"role": "assistant", "content": result["reply"]}]
             return outputs(result, history)
 
         def save_plan(history, state, request: gr.Request = None):
@@ -406,7 +417,7 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
             if state.get("settings_revision", 0) != settings_revision():
                 return outputs(state, [*history, {"role": "assistant", "content": "API 설정이 바뀌었어요. ‘다시 조회’로 초안을 확인한 뒤 확정해 주세요."}])
             result = invoke(state, login, action="confirm")
-            return outputs(result, [*history, {"role": "assistant", "content": user_reply(result)}])
+            return outputs(result, [*history, {"role": "assistant", "content": result["reply"]}])
 
         def reset_plan(state, request: gr.Request = None):
             browser_login(state, request)
@@ -573,8 +584,11 @@ if __name__ == "__main__":
     parser.add_argument("--open", action="store_true", help="시작할 때 기본 브라우저 열기")
     parser.add_argument("--hosted", action="store_true", help="서버 지도 키와 사용자별 Google 로그인으로 실행")
     args = parser.parse_args()
-    config = Settings.from_env()
-    theme = gr.themes.Soft(primary_hue="indigo", neutral_hue="slate")
+    try:
+        config = Settings.from_env(hosted=args.hosted)
+    except ValueError as error:
+        parser.error(str(error))
+    theme = build_theme()
     if args.hosted:
         import uvicorn
 

@@ -13,9 +13,10 @@ from google_auth_oauthlib.flow import Flow
 from oauthlib.oauth2 import OAuth2Error
 from requests import RequestException
 
-from .local_setup import AUTH_URI, TOKEN_URI
 from .providers import SCOPES
 
+AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
+TOKEN_URI = "https://oauth2.googleapis.com/token"
 OAUTH_PATH = "/auth/google"
 CALLBACK_PATH = f"{OAUTH_PATH}/callback"
 APP_PATH = "/sma/"
@@ -42,6 +43,15 @@ class HostedConfig:
         if not client_id or not client_secret:
             raise ValueError("서버에 SMA_GOOGLE_CLIENT_ID와 SMA_GOOGLE_CLIENT_SECRET을 설정해 주세요.")
         return cls(origin, client_id, client_secret)
+
+    def oauth_flow(self, verifier: str) -> Flow:
+        return Flow.from_client_config({"web": {
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "auth_uri": AUTH_URI,
+            "token_uri": TOKEN_URI,
+        }}, scopes=SCOPES, redirect_uri=self.origin + CALLBACK_PATH,
+            code_verifier=verifier, autogenerate_code_verifier=False)
 
 
 @dataclass(frozen=True)
@@ -84,13 +94,7 @@ class HostedAuth:
         return login.owner if login else None
 
     def oauth_flow(self, verifier: str) -> Flow:
-        return Flow.from_client_config({"web": {
-            "client_id": self.config.client_id,
-            "client_secret": self.config.client_secret,
-            "auth_uri": AUTH_URI,
-            "token_uri": TOKEN_URI,
-        }}, scopes=SCOPES, redirect_uri=self.config.origin + CALLBACK_PATH,
-            code_verifier=verifier, autogenerate_code_verifier=False)
+        return self.config.oauth_flow(verifier)
 
     def set_cookie(self, response: Response, name: str, value: str, duration: int):
         response.set_cookie(name, value, max_age=duration, secure=self.secure, httponly=True, samesite="lax")

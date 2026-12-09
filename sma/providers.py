@@ -12,6 +12,7 @@ from google.oauth2.credentials import Credentials
 
 from .config import Settings
 from .domain import KST, Busy, Draft, Plan, Route, UserError
+from .kakao_routes import lookup_kakao_route
 
 SCOPES = ["https://www.googleapis.com/auth/calendar.events.owned"]
 CALENDAR_API = "https://www.googleapis.com/calendar/v3"
@@ -47,6 +48,8 @@ def lookup_route(draft: Draft, settings: Settings) -> Route | None:
     link = route_link(draft)
     if draft.manual_minutes:
         return Route(draft.manual_minutes, "사용자 입력", link=link)
+    if settings.route_provider == "kakao" and draft.travel in {"DRIVE", "TRANSIT"}:
+        return lookup_kakao_route(draft, settings.kakao_rest_key)
     if not settings.maps_key:
         raise UserError("자동 경로 조회는 아직 연결되지 않았어요. 오른쪽 지도 링크에서 걸리는 시간을 확인한 뒤 ‘3시간’처럼 알려주세요.")
 
@@ -142,15 +145,15 @@ class GoogleCalendar:
     def session(self) -> AuthorizedSession:
         if self.user_credentials is not None:
             return AuthorizedSession(self.user_credentials)
-        if not self.settings.calendar_id or self.settings.calendar_id == "primary":
-            raise UserError("Google 캘린더가 연결되지 않았어요. 자동 등록하려면 ‘API 연결 설정’에서 테스트 캘린더를 연결해주세요.")
+        if not self.settings.calendar_id or (self.settings.calendar_id == "primary" and not self.settings.token_json):
+            raise UserError("Google 캘린더가 연결되지 않았어요. 상단의 ‘Google로 로그인’에서 연결해 주세요.")
         try:
             info = json.loads(self.settings.token_json) if self.settings.token_json else json.loads(
                 self.settings.token_path.read_text(encoding="utf-8-sig")
             )
             credentials = Credentials.from_authorized_user_info(info, SCOPES)
         except (OSError, ValueError, TypeError, AttributeError):
-            raise UserError("Google 캘린더 로그인이 필요해요. ‘API 연결 설정’에서 다시 연결해주세요.") from None
+            raise UserError("Google 캘린더 로그인이 필요해요. 상단의 ‘Google로 로그인’에서 연결해 주세요.") from None
         return AuthorizedSession(credentials)
 
     @property
@@ -183,14 +186,14 @@ class GoogleCalendar:
         except requests.HTTPError as error:
             status = error.response.status_code if error.response is not None else None
             if status in (401, 403):
-                raise UserError("Google 캘린더 접근이 거절됐어요. ‘API 연결 설정’에서 다시 로그인하고 캘린더 권한을 확인해주세요.") from None
+                raise UserError("Google 캘린더 접근이 거절됐어요. 다시 로그인하고 캘린더 권한을 확인해 주세요.") from None
             if status == 404:
-                raise UserError("테스트 캘린더를 찾을 수 없어요. ‘API 연결 설정’에서 캘린더 ID를 확인해주세요.") from None
+                raise UserError("연결한 Google 캘린더를 찾을 수 없어요. 로그인 계정을 확인해 주세요.") from None
             if status == 429:
                 raise UserError("Google 캘린더 조회 한도에 걸렸어요. 잠시 뒤 ‘다시 조회’해주세요.") from None
             raise UserError("Google 캘린더 조회에 실패했어요. 잠시 뒤 ‘다시 조회’해주세요.") from None
         except GoogleAuthError:
-            raise UserError("Google 캘린더 인증에 실패했어요. ‘API 연결 설정’에서 다시 로그인해주세요.") from None
+            raise UserError("Google 캘린더 인증에 실패했어요. 상단의 ‘Google로 로그인’에서 다시 연결해 주세요.") from None
         except (requests.RequestException, ValueError, TypeError, KeyError):
             raise UserError("Google 캘린더 일정을 확인할 수 없어요. 연결 상태를 확인하고 ‘다시 조회’해주세요.") from None
         return occupied

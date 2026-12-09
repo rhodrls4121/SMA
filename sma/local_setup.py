@@ -7,26 +7,28 @@ from pathlib import Path
 import re
 import sys
 from threading import Lock, Thread
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from uuid import uuid4
 
-from google_auth_oauthlib.flow import InstalledAppFlow
-from .providers import SCOPES
+from .domain import UserError
+from .hosted import HostedConfig
+from .local_calendar import authorize_calendar
 
 MAP_ISSUE = "https://console.cloud.google.com/apis/credentials"
 MAP_GUIDE = "https://developers.google.com/maps/documentation/routes/get-api-key"
-CAL_GUIDE = "https://developers.google.com/workspace/calendar/api/quickstart/python"
-CAL_PERSONAL = "https://console.cloud.google.com/auth/overview/personal"
-CAL_ENABLE = "https://console.cloud.google.com/apis/library/calendar-json.googleapis.com"
+KAKAO_MAP_GUIDE = "https://developers.kakao.com/docs/ko/kakaomap/common"
 MAP_DEMO = "https://developers.google.com/maps/demo-key"
 MUSEUM = "국립중앙박물관"
 MUSEUM_ADDRESS = "서울특별시 용산구 서빙고로 137"
 MUSEUM_SOURCE = "https://www.museum.go.kr/MUSEUM/contents/M0106010000.do"
 MAP_KEY = re.compile(r"AIza[A-Za-z0-9_-]{30,64}\Z")
-CAL_ID = re.compile(r"[A-Za-z0-9._+%#-]{1,200}@[A-Za-z0-9.-]{1,150}\Z")
-GOOGLE_CLIENT = re.compile(r"[A-Za-z0-9_-]{10,160}\.apps\.googleusercontent\.com\Z")
-AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
-TOKEN_URI = "https://oauth2.googleapis.com/token"
+KAKAO_KEY = re.compile(r"[A-Fa-f0-9]{32}\Z")
+PLACE_QUESTION = re.compile(
+    r"(?P<name>[가-힣A-Za-z0-9][^!?.？\n]{0,99}?)(?:의|은|는|이|가)?\s+"
+    r"(?:어디(?:야|예요|인가요|에?\s*있(?:어(?:요)?|나요))?"
+    r"|(?:도로명\s*)?(?:주소|위치)(?:는|가|를)?(?:\s*(?:알려\s*줘(?:요)?|뭐(?:야|예요)|어디(?:야|예요)?))?"
+    r"|지도에서\s*(?:찾아|검색해)\s*줘(?:요)?)[.!?？ ]*"
+)
 
 class Blob(ctypes.Structure):
     _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
@@ -61,32 +63,25 @@ def allowed_request(req, port):
 def normalize_places(value):
     return re.sub(r"국\s*중\s*박", MUSEUM, value)
 
-def map_result(value):
+
+def place_query(text):
+    match = PLACE_QUESTION.fullmatch(normalize_places(text))
+    return match["name"].strip() if match else None
+
+
+def map_result(value, provider="google"):
     query = normalize_places((value or "").strip())[:120]
     if not query:
         return "검색할 장소를 적어줘. 예: 국중박"
-    url = "https://www.google.com/maps/search/?" + urlencode({"api": "1", "query": query})
+    if provider == "kakao":
+        brand = "카카오맵"
+        url = "https://map.kakao.com/link/search/" + quote(query, safe="")
+    else:
+        brand = "Google 지도"
+        url = "https://www.google.com/maps/search/?" + urlencode({"api": "1", "query": query})
     if query == MUSEUM:
-        return f"**{MUSEUM}** · {MUSEUM_ADDRESS}\n\n[지도에서 보기]({url}) · [박물관 공식 안내]({MUSEUM_SOURCE})"
-    return f"[Google 지도에서 장소 검색]({url}) · 링크를 열면 검색어가 Google 지도에 전달돼요."
-
-def museum_lookup(text):
-    cleaned = normalize_places(text)
-    return MUSEUM in cleaned and bool(re.search(r"어디|위치|주소|알아[?？]?$", cleaned.strip()))
-
-def desktop_config(raw):
-    value = json.loads(raw)
-    if not isinstance(value, dict) or not isinstance(value.get("installed"), dict):
-        raise ValueError("desktop client required")
-    data = value["installed"]
-    if not GOOGLE_CLIENT.fullmatch(str(data.get("client_id", ""))) or not re.fullmatch(
-        r"[A-Za-z0-9_-]{8,160}", str(data.get("client_secret", ""))
-    ):
-        raise ValueError("invalid desktop client")
-    # Never use token/auth endpoints, redirect destinations or scopes supplied by the browser.
-    return {"installed": {"client_id": data["client_id"], "client_secret": data["client_secret"],
-                          "auth_uri": AUTH_URI, "token_uri": TOKEN_URI,
-                          "redirect_uris": ["http://localhost"]}}
+        return f"[지도에서 보기]({url}) · [박물관 공식 안내]({MUSEUM_SOURCE})"
+    return f"[{brand}에서 장소 보기]({url})"
 
 class LocalSetup:
     def __init__(self, base, path=None):
@@ -127,63 +122,76 @@ class LocalSetup:
             self.values = value
             self.revision += 1
 
-    def status(self):
+    def map_status(self):
         config = self.current()
-        maps = ("키 입력됨 · 실제 경로 조회 전" if config.maps_key else
-                f"미연결 · [시험용 Demo Key]({MAP_DEMO}) 또는 [일반 Routes 키 안내]({MAP_GUIDE}). 지도 링크는 키 없이 열려요.")
-        cal = ("설정됨 · 실제 일정 조회 전" if config.calendar_id and config.calendar_id != "primary" and (config.token_json or config.token_path.is_file()) else
-               f"미연결 · [개인용 OAuth 설정]({CAL_PERSONAL}) · [Calendar API 켜기]({CAL_ENABLE}). 연결 없이도 일정 파일을 받을 수 있어요.")
-        parts = [f"**Google Routes:** {maps}", f"**Google Calendar:** {cal}"]
+        if config.route_provider == "kakao":
+            map_service = "카카오맵 · 카카오모빌리티"
+            maps = ("키 입력됨 · 실제 경로 조회 전" if config.kakao_rest_key else
+                    f"미연결 · [카카오맵 REST API 설정]({KAKAO_MAP_GUIDE})")
+        else:
+            map_service = "Google Routes"
+            maps = ("키 입력됨 · 실제 경로 조회 전" if config.maps_key else
+                    f"미연결 · [시험용 Demo Key]({MAP_DEMO}) 또는 [일반 Routes 키 안내]({MAP_GUIDE}). 지도 링크는 키 없이 열려요.")
+        parts = [f"**{map_service}** · {maps}"]
         if self.blocked:
-            parts.append("이 Windows 계정에서 기존 암호화 설정을 읽지 못했어요. 기존 파일은 덮어쓰지 않아요.")
-        if self.oauth_note:
-            parts.append(self.oauth_note)
+            parts.append("이 Windows 계정에서 암호화 설정을 읽지 못했어요.")
         return "\n\n".join(parts)
+
+    def calendar_status(self):
+        if self.oauth_note:
+            return self.oauth_note
+        config = self.current()
+        if config.calendar_id == "primary" and config.token_json:
+            return "Google Calendar 기본 캘린더에 연결했어요."
+        if config.calendar_id and config.calendar_id != "primary" and (config.token_json or config.token_path.is_file()):
+            return "설정한 Google Calendar에 연결했어요."
+        return "Google Calendar 미연결"
 
     def save_key(self, key, req):
         if not self.enabled or not allowed_request(req, self.base.port):
-            return "", self.status(), "이 PC의 로컬 주소에서만 설정할 수 있어요."
+            return "", self.map_status(), "이 PC의 로컬 주소에서만 설정할 수 있어요."
         key = (key or "").strip()
-        if not MAP_KEY.fullmatch(key):
-            return "", self.status(), "Google Maps 키 형식이 맞지 않아요. 기존 키는 유지했어요."
+        kakao = self.base.route_provider == "kakao"
+        pattern, name, label = (KAKAO_KEY, "kakao_rest_key", "카카오 REST API") if kakao else (MAP_KEY, "maps_key", "Google Routes API")
+        if not pattern.fullmatch(key):
+            return "", self.map_status(), f"{label} 키 형식을 확인해 주세요."
         try:
-            self._save({"maps_key": key})
+            self._save({name: key})
         except OSError:
-            return "", self.status(), "Windows 암호화 저장에 실패했어요."
-        return "", self.status(), "키를 암호화해 저장했어요. 다음 경로 조회부터 적용돼요."
+            return "", self.map_status(), "Windows 암호화 저장에 실패했어요."
+        return "", self.map_status(), "키를 암호화해 저장했어요. 다음 경로 조회부터 적용돼요."
 
-    def start_oauth(self, calendar_id, raw, req):
+    def start_oauth(self, req):
         if not self.enabled or not allowed_request(req, self.base.port):
-            return "", "", self.status(), "이 PC의 로컬 주소에서만 설정할 수 있어요."
-        cal = (calendar_id or "").strip()
-        if not CAL_ID.fullmatch(cal) or len(raw or "") > 16000:
-            return "", "", self.status(), "테스트 캘린더 ID와 데스크톱 앱용 JSON을 확인해줘."
+            return "이 PC의 로컬 주소에서만 Google Calendar를 연결할 수 있어요."
         try:
-            config = desktop_config(raw or "")
-        except (ValueError, TypeError):
-            return "", "", self.status(), "Google 데스크톱 앱용 OAuth JSON 형식이 아니에요."
+            config = HostedConfig.from_env()
+            origin = urlsplit(config.origin)
+            if origin.scheme != "http" or origin.hostname not in {"localhost", "127.0.0.1"} or not origin.port or origin.port == self.base.port:
+                raise ValueError("invalid local callback address")
+        except ValueError:
+            return "로컬 Google 로그인 설정이 필요해요. 기존 Google OAuth 클라이언트와 콜백 주소를 확인해 주세요."
         with self.lock:
-            already = self.busy or self.blocked
-            if not already:
-                self.busy = True
-                self.oauth_note = "브라우저에서 Google 승인을 완료한 뒤 ‘상태 새로고침’을 눌러줘."
-        if already:
-            return "", "", self.status(), "이미 인증 중이거나 기존 설정에 접근할 수 없어요."
-        Thread(target=self._authorize, args=(config, cal), daemon=True).start()
-        return "", "", self.status(), "Google 승인 창을 여는 중이에요. 실제 일정은 쓰지 않아요."
+            if self.blocked:
+                return "이 Windows 계정에서 암호화 설정을 읽지 못했어요."
+            if self.busy:
+                return self.oauth_note
+            self.busy = True
+            self.oauth_note = "브라우저에서 Google 계정을 선택하고 Calendar 접근을 승인해 주세요."
+        Thread(target=self._authorize, args=(config,), daemon=True).start()
+        return self.calendar_status()
 
-    def _authorize(self, config, cal):
+    def _authorize(self, config):
+        note = "Google 캘린더 승인을 완료하지 못했어요. 다시 로그인해 주세요."
         try:
-            flow = InstalledAppFlow.from_client_config(config, SCOPES, autogenerate_code_verifier=True)
-            token = flow.run_local_server(host="127.0.0.1", port=0, open_browser=True,
-                                          authorization_prompt_message=None, timeout_seconds=120,
-                                          access_type="offline", prompt="consent")
-            if not token.refresh_token or not token.has_scopes(SCOPES):
-                raise ValueError("invalid authorization")
-            self._save({"calendar_id": cal, "token_json": token.to_json()})
-            self.oauth_note = "Google 승인을 암호화해 저장했어요. 새 조회부터 적용돼요."
-        except Exception:
-            self.oauth_note = "Google 승인을 완료하지 못했어요. 테스트 사용자와 OAuth 설정을 확인해줘."
+            token = authorize_calendar(config)
+            self._save({"calendar_id": "primary", "token_json": token.to_json()})
+            note = "Google Calendar 기본 캘린더에 연결했어요."
+        except UserError as error:
+            note = str(error)
+        except (OSError, ValueError):
+            pass
         finally:
             with self.lock:
+                self.oauth_note = note
                 self.busy = False

@@ -1,5 +1,7 @@
 # SMA 일정관리에이전트
 
+**배포 버전 0.5.0**
+
 ## 프로젝트 소개
 
 SMA(Schedule Management Agent)는 이동, 과제, 약속처럼 여러 조건이 얽힌 일정을 한국어 대화로 계획하는 앱이다. 필요한 정보를 한 가지씩 물어보고, 확인한 답은 현재 초안에 유지한다. 이동·준비·알림이 포함된 시간표를 미리 보여주며, 사용자가 확정하면 Google Calendar에 등록한다. 기준 시간대는 한국 시간(Asia/Seoul)이다.
@@ -15,7 +17,7 @@ git clone https://github.com/rhodrls4121/SMA.git
 cd SMA
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-Copy-Item .env.example .env
+if (-not (Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
 ollama pull qwen2.5:3b
 .\run-sma.cmd
 ```
@@ -27,30 +29,26 @@ git clone https://github.com/rhodrls4121/SMA.git
 cd SMA
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-cp .env.example .env
+[ -f .env ] || cp .env.example .env
 ollama pull qwen2.5:3b
 .venv/bin/python app.py
 ```
 
-기본 주소는 [http://127.0.0.1:7860/](http://127.0.0.1:7860/)이다. Google 서비스 연결 전에도 일정 대화, 수동 이동 시간 입력, 완성된 시간표의 `.ics` 내보내기를 사용할 수 있다. Ollama가 별도 주소에서 실행 중이라면 `SMA_OLLAMA_URL`을 설정한다.
+기본 주소는 [http://127.0.0.1:7860/](http://127.0.0.1:7860/)이다. 기본 모델인 Ollama의 Qwen 2.5 3B는 로컬에서 실행한다. 지도와 캘린더를 연결하기 전에도 일정 대화, 수동 이동 시간 입력, `.ics` 내보내기를 사용할 수 있다. Ollama가 별도 주소에서 실행 중이라면 `SMA_OLLAMA_URL`을 설정한다.
 
-### Google 서비스 연결
+### 로컬 앱에서 카카오 경로 사용하기
 
-| 실행 모드 | 지도 | 캘린더 |
-| --- | --- | --- |
-| 기본 로컬 실행 | 서버 설정의 Routes API 키 또는 사용자가 입력한 이동 시간 | 설정한 테스트 캘린더에 직접 등록하거나 `.ics`로 내보내기 |
-| 사용자별 Google 로그인 | 운영 서버의 Routes API 키 | Google 로그인으로 연결한 계정의 기본 캘린더 |
+Windows에서 앱의 **지도 API 키**를 펼치고 별도로 받은 **카카오 REST API 키**를 입력한 뒤 **지도 키 저장**을 누른다. 저장된 키는 해당 Windows 계정에 암호화된다. 카카오맵 대중교통과 카카오모빌리티 자동차에 같은 키를 사용한다.
 
-**기본 로컬 실행에서 직접 등록하기**
+Linux 로컬 실행에서는 `SMA_KAKAO_REST_API_KEY`를 실행 환경이나 개인 `.env`에 설정한다. 실제 인증 정보는 ZIP에 포함되지 않는다.
 
-1. Google Cloud에서 Calendar API를 켜고 **데스크톱 앱 OAuth 클라이언트**를 만든다. 테스트 모드라면 로그인할 계정을 테스트 사용자로 추가한다.
-2. 전용 테스트 캘린더 ID를 `.env`의 `SMA_CALENDAR_ID`에 넣고, 다운로드한 OAuth JSON으로 인증한다. Windows 로컬에서는 **API 연결 설정**에서 지도 키와 테스트 캘린더를 연결하는 방법도 있다.
+자동차는 예정 출발 시각의 예상 소요 시간을 조회한다. 도착 기준은 소요 시간을 이용해 출발 시각을 추정한다. 대중교통 조회에는 지정 시각의 시간표가 반영되지 않으므로 결과를 일반 소요 시간으로 표시하고, 지도에서 확인한 시간을 직접 입력할 수 있다. 도보와 자전거는 Google Routes로 조회한다. Google Routes로 되돌리려면 `SMA_ROUTE_PROVIDER=google`로 설정한다.
 
-   ```powershell
-   .\.venv\Scripts\python.exe auth_calendar.py "C:\경로\client_secret.json"
-   ```
+### Google Calendar 연결
 
-   Linux에서는 실행 파일 경로에 `.venv/bin/python`을 사용한다. 자동 경로 조회에 사용할 [Google Routes API 키](https://developers.google.com/maps/documentation/routes/get-api-key)는 `SMA_MAPS_API_KEY`에 설정한다.
+Windows 로컬 앱 상단의 **Google로 로그인**을 누른다. 브라우저에서 계정을 선택하고 Calendar 접근을 허용하면, 승인한 일정이 해당 계정의 기본 캘린더에 등록된다. 로그인 연결 정보는 해당 Windows 계정에 암호화된다.
+
+로컬 실행의 운영자 설정은 `.env`의 `SMA_GOOGLE_CLIENT_ID`, `SMA_GOOGLE_CLIENT_SECRET`, `SMA_PUBLIC_ORIGIN=http://localhost:7870`을 사용한다. Google Cloud에 등록된 콜백 주소는 `http://localhost:7870/auth/google/callback`이다. 앱 화면은 7860에서 열리고 브라우저 로그인 중에 7870을 사용하므로, 같은 PC에서 호스팅 모드를 실행 중이면 종료하고 로그인한다.
 
 **사용자별 Google 로그인 모드**
 
@@ -83,10 +81,14 @@ Linux에서는 `.venv/bin/python app.py --hosted`를 사용한다. 브라우저�
 | --- | --- |
 | 단순 알림 | “내일 오전 7시에 일어날 거니까 알람 맞춰줘”는 알림에 필요한 날짜와 시각을 확인한다. |
 | 이동·활동 계획 | 출발 또는 도착 목표에 맞춰 경로와 알림을 계산한다. 활동과 이동의 시각을 따로 관리한다. |
+| 대화에서 장소 조회 | “국중박 어디야?”처럼 물으면 주소와 지도 링크를 보여준다. 이동 계획의 출발지와 목적지는 경로 조회에 자동으로 사용한다. |
 | 준비와 후속 일정 | 복합 계획에서 준비 항목이나 다음 이동을 검토한다. |
 | 일정 전환과 수정 | 새 일정으로 넘어갈 때 진행 중인 초안을 보류한다. 기존 값을 바꿀 때에는 변경 내용을 확인하고 반영한다. |
+| 화면 테마 | 상단 **다크 모드** 버튼으로 전환한다. 선택한 테마는 브라우저에 저장되며 화면을 전환해도 초안을 이어갈 수 있다. |
 
-### 실행 화면
+### 일정 대화 화면 예시
+
+아래 캡처는 대화와 일정표의 흐름을 보여주는 이전 화면이다.
 
 **같은 서울행에서 오전·오후만 확인**
 
@@ -118,9 +120,10 @@ print(preview)
 | 기술 | 역할 |
 | --- | --- |
 | Python 3.12 · Gradio | 일정 대화, 초안, 시간표와 확정 화면 |
-| Ollama · Qwen 2.5 3B | 일반 일정 입력의 문맥을 먼저 해석하고 펑션콜링으로 변경 후보를 제안 |
+| Ollama · Qwen 2.5 3B, 선택 구성 Groq · GPT-OSS 20B | 대화의 문맥을 해석하고 펑션콜링으로 변경 후보를 제안 |
 | LangGraph · Pydantic | 문맥 해석, 입력 근거 검증, 추가 질문, 미리보기, 승인을 상태에 따라 분기 |
-| Google Routes API · Google Calendar API | 이동 경로 조회, 기존 일정 확인, 승인한 계획 등록 |
+| 카카오맵 · 카카오모빌리티 · Google Routes | 장소 및 이동 경로 조회 |
+| Google Calendar API | 기존 일정 확인과 승인된 계획 등록 |
 | FastAPI · SQLite | Google 로그인 모드와 Windows 로컬 초안 보관 처리 |
 
 ```mermaid
@@ -136,10 +139,11 @@ flowchart LR
 
 | 경로 | 역할 |
 | --- | --- |
-| [`app.py`](app.py) | 화면과 Gradio 콜백 |
-| [`sma/agent.py`](sma/agent.py) · [`prompts/schedule_agent.txt`](prompts/schedule_agent.txt) | 문맥 해석, 펑션콜링, 일정 상태와 승인 흐름 |
+| [`app.py`](app.py) · [`sma/ui.py`](sma/ui.py) | 화면, 테마, Gradio 콜백 |
+| [`sma/agent.py`](sma/agent.py) · [`prompts/`](prompts/) | 문맥 해석, 펑션콜링, 일정 상태와 승인 흐름 |
 | [`sma/domain.py`](sma/domain.py) · [`sma/korean_time.py`](sma/korean_time.py) | 일정 데이터, 한국어 날짜·시각, 계획 계산 |
-| [`sma/providers.py`](sma/providers.py) · [`sma/hosted.py`](sma/hosted.py) | 지도·캘린더 API와 Google 로그인 |
+| [`sma/providers.py`](sma/providers.py) · [`sma/kakao_routes.py`](sma/kakao_routes.py) | 지도·캘린더 API와 경로 계산 |
+| [`sma/local_calendar.py`](sma/local_calendar.py) · [`sma/hosted.py`](sma/hosted.py) | 로컬·호스팅 모드의 Google 로그인 |
 | [`sma/draft_store.py`](sma/draft_store.py) · [`sma/ical_export.py`](sma/ical_export.py) | 로컬 초안 보관과 일정 파일 내보내기 |
 | [`tests/`](tests/) | 문맥, 날짜·시각, 승인, 외부 API, 세션 회귀 테스트 |
 
