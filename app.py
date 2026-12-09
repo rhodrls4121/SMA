@@ -8,7 +8,7 @@ import re
 import gradio as gr
 
 from sma.agent import MAX_PAUSED_DRAFTS, SAMPLE_REQUEST, SAMPLE_ROUTE, WorkflowContext, create_workflow, is_affirmative, is_confirmation, pause_active
-from sma.config import Settings
+from sma.config import GPT_MODEL, Settings
 from sma.ical_export import calendar_text
 from sma.domain import KST, MEAL_NAMES, MODE_NAMES, WEEKDAYS, UserError
 from sma.draft_store import DraftStore, has_draft
@@ -16,7 +16,7 @@ from sma.hosted import APP_PATH, OAUTH_PATH, HostedAuth, HostedConfig
 from sma.kakao_routes import find_place
 from sma.providers import GoogleCalendar, route_link
 from sma.local_setup import (
-    KAKAO_KEY, MAP_DEMO, MAP_GUIDE, MAP_KEY,
+    GOOGLE_CLIENT_ID, KAKAO_KEY, MAP_DEMO, MAP_GUIDE, MAP_KEY,
     MUSEUM, MUSEUM_ADDRESS, LocalSetup, allowed_request, map_result, normalize_places, place_query,
 )
 from sma.ui import CSS, HEAD, build_theme
@@ -53,19 +53,19 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
     setup = None if hosted else LocalSetup(settings)
     archives = DraftStore() if setup and setup.enabled else None
 
-    workflow = create_workflow(setup.current() if setup else settings)
-    workflow_revision = 0
+    workflow = create_workflow(setup.current() if setup else settings), 0
 
     def settings_revision():
         return setup.revision if setup else 0
 
     def active_workflow():
-        nonlocal workflow, workflow_revision
-        revision = settings_revision()
-        if setup and revision != workflow_revision:
-            workflow = create_workflow(setup.current())
-            workflow_revision = revision
-        return workflow, workflow_revision
+        nonlocal workflow
+        active = workflow
+        if setup and settings_revision() != active[1]:
+            current, revision = setup.snapshot()
+            active = create_workflow(current), revision
+            workflow = active
+        return active
 
     def browser_login(state, request):
         if not hosted:
@@ -80,6 +80,13 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
     def invoke(state, login, **updates):
         engine, revision = active_workflow()
         args = {**state, **updates}
+        text = updates.get("text", "")
+        registration = updates.get("action") == "confirm" or is_confirmation(text) or (
+            is_affirmative(text) and (state.get("approval") or {}).get("register")
+        )
+        if registration and state.get("settings_revision", 0) != revision:
+            return {**state, "plan": None, "calendar_checked": False,
+                    "reply": "연결 설정이 바뀌었어요. ‘다시 조회’로 초안을 확인한 뒤 확정해 주세요."}
         if login:
             result = engine.invoke(args, context=WorkflowContext(GoogleCalendar(settings, user_credentials=login.credentials)))
             result["owner"] = login.owner
@@ -91,9 +98,12 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
     def save_maps(key, request: gr.Request):
         return setup.save_key(key, request)
 
-    def connect_calendar(request: gr.Request):
-        message = setup.start_oauth(request)
-        return message, gr.update(active=setup.busy)
+    def connect_gpt(key, request: gr.Request):
+        return setup.apply_groq_key(key, request)
+
+    def connect_calendar(client_id, client_secret, request: gr.Request):
+        message = setup.start_oauth(client_id, client_secret, request)
+        return "", "", message, gr.update(active=setup.busy)
 
     def watch_calendar():
         return setup.calendar_status(), gr.update(active=setup.busy)
@@ -101,7 +111,7 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
     calendar_name = "Google Calendar"
     kakao_routes = settings.route_provider == "kakao"
     maps_name = "카카오맵 · 카카오모빌리티" if kakao_routes else "Google Maps"
-    agent_name = f"{settings.llm_service} · {settings.active_model}"
+    agent_name = f"Groq · {GPT_MODEL}"
 
     with gr.Blocks(title="SMA 일정관리", analytics_enabled=False) as app:
         with gr.Row(elem_id="sma-header"):
@@ -116,23 +126,36 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
                     '<p>연결된 Google 계정의 기본 캘린더에 등록해요.</p>'
                     '<button type="submit">로그아웃</button></form>')
         if setup and setup.enabled:
+            with gr.Accordion("GPT 연결 설정", open=False):
+                with gr.Row():
+                    groq_key = gr.Textbox(label="Groq API 키", type="password", max_lines=1)
+                    apply_groq = gr.Button("Groq 키 적용")
+                gpt_status = gr.Markdown(setup.gpt_status())
+            app.load(setup.gpt_status, outputs=gpt_status, api_name=False, queue=False)
+            apply_groq.click(connect_gpt, [groq_key], [groq_key, gpt_status], api_name=False, queue=False)
             with gr.Row(elem_id="sma-calendar-controls"):
                 calendar_status = gr.Markdown(setup.calendar_status())
-                authorize = gr.Button("Google로 로그인", scale=0, min_width=142, elem_id="sma-calendar-login")
+            with gr.Accordion("캘린더 연결 설정", open=False):
+                with gr.Row():
+                    oauth_client = gr.Textbox(label="Google OAuth 클라이언트 ID", type="password", max_lines=1)
+                    oauth_secret = gr.Textbox(label="Google OAuth 클라이언트 비밀값", type="password", max_lines=1)
+                authorize = gr.Button("Google로 로그인", elem_id="sma-calendar-login")
+                gr.Markdown("로그인 연결은 앱을 닫을 때까지 유지돼요.")
             calendar_watch = gr.Timer(value=1, active=False)
-            authorize.click(connect_calendar, None, [calendar_status, calendar_watch], api_name=False, queue=False)
+            authorize.click(connect_calendar, [oauth_client, oauth_secret],
+                            [oauth_client, oauth_secret, calendar_status, calendar_watch], api_name=False, queue=False)
             calendar_watch.tick(watch_calendar, None, [calendar_status, calendar_watch], api_name=False, queue=False)
             with gr.Accordion("지도 API 키", open=False):
                 map_status = gr.Markdown(setup.map_status())
                 with gr.Row():
                     key_label = "카카오 REST API 키" if kakao_routes else "Google Routes API 키"
                     map_key = gr.Textbox(label=key_label, type="password", max_lines=1)
-                    save_key = gr.Button("지도 키 저장")
-                setting_note = gr.Markdown("저장한 키는 이 Windows 계정에 암호화해 보관해요.")
+                    save_key = gr.Button("지도 키 적용")
+                setting_note = gr.Markdown("지도 키는 앱을 닫을 때까지 적용돼요.")
             app.load(setup.map_status, outputs=map_status, api_name=False, queue=False)
             app.load(setup.calendar_status, outputs=calendar_status, api_name=False, queue=False)
             save_key.click(save_maps, [map_key], [map_key, map_status, setting_note],
-                           api_name=False, concurrency_id="schedule")
+                           api_name=False, queue=False)
         with gr.Row(equal_height=False, elem_id="sma-workspace"):
             with gr.Column(scale=5, min_width=280, elem_classes="sma-panel"):
                 chat = gr.Chatbot(label="일정 대화", height="clamp(220px, 37vh, 390px)", buttons=[],
@@ -205,7 +228,7 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
             step = result.get("step", 0)
             draft = root.followups[step - 1] if root and step else root
             pending = result.get("pending")
-            approval = result.get("approval") or result.get("archive_approval") or {}
+            approval = result.get("approval") or {}
             approval_notice = ""
             if approval.get("question"):
                 approval_notice = f"> **승인 대기** {plain_markdown(approval['question'])}\n> ‘네’ 또는 ‘아니요’로 답해 주세요."
@@ -296,7 +319,7 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
                     if setup and not (kakao_routes and draft.travel in {"DRIVE", "TRANSIT"}) and not setup.current().maps_key:
                         details.append(f"[시험용 지도 키]({MAP_DEMO}) · [일반 Routes 설정]({MAP_GUIDE}) · 키 없이 지도에서 본 시간을 직접 입력해도 돼요.")
             elif not result.get("calendar_checked") and not hosted and setup.enabled:
-                details.append("상단의 **Google로 로그인**에서 캘린더를 연결하거나 아래에서 일정 파일을 받을 수 있어요.")
+                details.append("상단의 **캘린더 연결 설정**에서 Google로 로그인하거나 아래에서 일정 파일을 받을 수 있어요.")
             if preview and preview.route:
                 route = preview.route
                 route_line = f"**이동** {route.minutes}분 · {route.source}"
@@ -353,12 +376,11 @@ def build_app(settings: Settings, hosted: HostedAuth | None = None):
             login = browser_login(state, request)
             clean = (text or "").strip()
             confirming = is_confirmation(clean)
-            if re.search(r"\bgsk_[A-Za-z0-9_-]{20,}\b", clean):
-                history = [*history, {"role": "assistant", "content": "API 키는 일정 대화에 입력하지 마세요."}]
-                return outputs(state, history)
-            if MAP_KEY.fullmatch(clean) or (kakao_routes and KAKAO_KEY.fullmatch(clean)) or ("client_secret" in clean and "googleusercontent.com" in clean):
+            if (MAP_KEY.fullmatch(clean) or KAKAO_KEY.fullmatch(clean) or GOOGLE_CLIENT_ID.fullmatch(clean)
+                    or re.search(r"\b(?:gsk_|GOCSPX-)[A-Za-z0-9_-]{15,}\b", clean)
+                    or ("client_secret" in clean and "googleusercontent.com" in clean)):
                 guidance = ("배포용 SMA는 Google 로그인으로 연결해요. 키나 비밀번호는 입력하지 마세요." if hosted
-                            else "지도 키는 ‘지도 API 키’에 입력하고, 캘린더는 상단의 ‘Google로 로그인’에서 연결해 주세요.")
+                            else "키는 채팅 밖의 설정에 입력해 주세요. Groq는 ‘GPT 연결 설정’, 지도는 ‘지도 API 키’, Google OAuth는 ‘캘린더 연결 설정’을 이용해 주세요.")
                 history = [*history, {"role": "assistant", "content": guidance}]
                 return outputs(state, history)
             if query := place_query(clean):

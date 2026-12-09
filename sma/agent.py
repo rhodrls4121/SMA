@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from pydantic import ValidationError
 
-from .config import ROOT, Settings
+from .config import GPT_MODEL, ROOT, Settings
 from .domain import KST, MODE_NAMES, UNSPECIFIC_PLACES, WEEKDAYS, Draft, Plan, Route, UserError, make_plan, planned_entries, travel_overlaps_meal
 from .korean_time import KOREAN_HOURS, TIME_PATTERN, arrival_edit, clock_parts, clock_value, date_mentions, mentioned_times, resolve_date, resolve_period, simple_datetime_edit
 from .providers import GoogleCalendar, lookup_route
@@ -18,7 +18,6 @@ from .providers import GoogleCalendar, lookup_route
 SAMPLE_REQUEST = "내일 14:00~15:00 팀 발표. 대중교통으로 갈 거고 발표 준비도 필요해."
 SAMPLE_ROUTE = "출발지: 오산역 / 목적지: 수원역"
 TOOL_NAME = "update_schedule_draft"
-PROMPT_PATH = ROOT / "prompts" / "schedule_agent.txt"
 GROQ_PROMPT_PATH = ROOT / "prompts" / "schedule_agent_groq.txt"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
@@ -216,12 +215,12 @@ def draft_arguments(message: dict) -> tuple[dict | None, bool]:
     return None, False
 
 
-def schedule_messages(state: State, draft: Draft, now: datetime, prompt_path=PROMPT_PATH) -> list[dict]:
+def schedule_messages(state: State, draft: Draft, now: datetime) -> list[dict]:
     text = state["text"]
     try:
-        prompt = prompt_path.read_text(encoding="utf-8").strip()
+        prompt = GROQ_PROMPT_PATH.read_text(encoding="utf-8").strip()
     except OSError:
-        raise UserError(f"prompts/{prompt_path.name} 파일을 읽을 수 없어요. 파일이 있는지 확인해주세요.") from None
+        raise UserError(f"prompts/{GROQ_PROMPT_PATH.name} 파일을 읽을 수 없어요. 파일이 있는지 확인해주세요.") from None
     clocks = list(TIME_PATTERN.finditer(text))
     times = mentioned_times(text)
     ambiguous_clock = clocks[0][0] if len(clocks) == 1 and not times and clocks[0]["korean_hour"] and (
@@ -250,17 +249,6 @@ def schedule_messages(state: State, draft: Draft, now: datetime, prompt_path=PRO
     ]
 
 
-def ollama_request(state: State, draft: Draft, now: datetime, settings: Settings) -> dict:
-    return {
-        "model": settings.model,
-        "stream": False,
-        "keep_alive": "10m",
-        "messages": schedule_messages(state, draft, now),
-        "tools": SCHEDULE_TOOLS,
-        "options": {"temperature": 0, "num_predict": 360, "num_ctx": 4096},
-    }
-
-
 def schedule_response(message: dict, text: str, service: str, trace: list[str]) -> tuple[dict | None, str, list[str], list[dict]]:
     arguments, recovered = draft_arguments(message)
     if arguments is not None:
@@ -275,32 +263,8 @@ def schedule_response(message: dict, text: str, service: str, trace: list[str]) 
     return None, "" if "<tool_call>" in note else note, trace, []
 
 
-def read_ollama(state: State, draft: Draft, now: datetime, settings: Settings) -> tuple[dict | None, str, list[str], list[dict]]:
-    started = monotonic()
-    body = ollama_request(state, draft, now, settings)
-    try:
-        response = requests.post(
-            settings.ollama_url + "/api/chat",
-            json=body,
-            timeout=settings.ollama_timeout,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        message = payload["message"]
-        trace = [f"Ollama 응답 · {monotonic() - started:.2f}초"]
-        for field, label in (("load_duration", "모델 로드"), ("prompt_eval_duration", "입력 처리"), ("eval_duration", "응답 생성")):
-            if isinstance(duration := payload.get(field), (int, float)) and duration >= 100_000_000:
-                trace.append(f"{label} · {duration / 1e9:.2f}초")
-
-        return schedule_response(message, state["text"], "Ollama", trace)
-    except requests.Timeout:
-        raise UserError("Ollama 응답 시간이 지났어요. 다시 보내거나 모델 설정을 확인해주세요.") from None
-    except (requests.RequestException, ValueError, TypeError, AttributeError, KeyError):
-        raise UserError(f"Ollama의 '{settings.model}' 모델을 호출할 수 없어요. 주소와 모델 설치를 확인해주세요.") from None
-
-
-def groq_request(state: State, draft: Draft, now: datetime, settings: Settings) -> dict:
-    messages = schedule_messages(state, draft, now, GROQ_PROMPT_PATH)
+def groq_request(state: State, draft: Draft, now: datetime) -> dict:
+    messages = schedule_messages(state, draft, now)
     history = messages[1:-1]
     messages[1:-1] = []
     if len(history) == 3 and history[-1]["role"] == "tool":
@@ -313,7 +277,7 @@ def groq_request(state: State, draft: Draft, now: datetime, settings: Settings) 
             },
         }]}, {"role": "tool", "tool_call_id": call_id, "content": result["content"]}]
     return {
-        "model": settings.groq_model,
+        "model": GPT_MODEL,
         "messages": messages,
         "tools": SCHEDULE_TOOLS,
         "temperature": 0,
@@ -325,14 +289,14 @@ def groq_request(state: State, draft: Draft, now: datetime, settings: Settings) 
 
 def read_groq(state: State, draft: Draft, now: datetime, settings: Settings) -> tuple[dict | None, str, list[str], list[dict]]:
     if not settings.groq_api_key:
-        raise UserError("Groq 키가 없어요. 로컬 .env에 GROQ_API_KEY를 설정하고 앱을 다시 실행해 주세요.")
+        raise UserError("Groq API 키가 필요해요. Windows 앱의 ‘GPT 연결 설정’에 입력하거나 실행 환경에 GROQ_API_KEY를 설정해 주세요.")
     started = monotonic()
-    body = groq_request(state, draft, now, settings)
+    body = groq_request(state, draft, now)
     try:
         response = requests.post(GROQ_CHAT_URL, json=body, timeout=30,
                                  headers={"Authorization": f"Bearer {settings.groq_api_key}"})
         if response.status_code == 401:
-            raise UserError("Groq가 API 키를 인증하지 못했어요. 로컬 .env의 키와 만료 여부를 확인해 주세요.")
+            raise UserError("Groq가 API 키를 인증하지 못했어요. GPT 연결 설정과 키의 만료 여부를 확인해 주세요.")
         if response.status_code == 429:
             retry_after = response.headers.get("Retry-After", "")
             wait = f"{retry_after}초 뒤에" if retry_after.isdecimal() and 0 < int(retry_after) <= 60 else "잠시 뒤에"
@@ -350,7 +314,7 @@ def read_groq(state: State, draft: Draft, now: datetime, settings: Settings) -> 
     except requests.Timeout:
         raise UserError("Groq 응답 시간이 지났어요. 다시 보내 주세요.") from None
     except requests.HTTPError as error:
-        raise UserError(f"Groq가 {settings.groq_model} 요청을 처리하지 못했어요 (HTTP {error.response.status_code}).") from None
+        raise UserError(f"Groq가 {GPT_MODEL} 요청을 처리하지 못했어요 (HTTP {error.response.status_code}).") from None
     except (requests.RequestException, ValueError, TypeError, AttributeError, KeyError, IndexError):
         raise UserError("Groq의 응답을 읽을 수 없어요. 인터넷 연결을 확인하고 다시 보내 주세요.") from None
 
@@ -1110,12 +1074,11 @@ def create_workflow(settings: Settings, clock=lambda: datetime.now(KST)):
         trace = ["별도 일정으로 분리"] if switching else []
         model_failure = None
         try:
-            read_model = read_groq if settings.llm_provider == "groq" else read_ollama
-            fields, model_text, model_trace, turn = read_model(effective, draft, now, settings)
+            fields, model_text, model_trace, turn = read_groq(effective, draft, now, settings)
             trace.extend(model_trace)
         except UserError as error:
             model_failure = error
-            trace.append(f"{settings.llm_service} 해석 실패")
+            trace.append("Groq 해석 실패")
 
         try:
             patch = movement_update(draft, text, now, pending) or alarm_update(draft, text, now)

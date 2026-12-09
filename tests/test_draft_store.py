@@ -13,7 +13,7 @@ class DraftRestoreTests(TestCase):
         draft = Draft(title="회귀 테스트 회의", date=date(2026, 12, 8),
                       start=time(13), end=time(14), travel="NONE")
         engine = create_workflow(Settings(), clock=lambda: now)
-        with patch("sma.agent.read_ollama") as llm, patch("sma.agent.lookup_route") as route, \
+        with patch("sma.agent.read_groq") as llm, patch("sma.agent.lookup_route") as route, \
                 patch("sma.agent.GoogleCalendar.busy") as busy, patch("sma.agent.GoogleCalendar.save") as save:
             result = engine.invoke({"action": "restore", "now": now, "draft": draft})
             self.assertEqual(result["draft"], draft)

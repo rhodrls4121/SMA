@@ -29,15 +29,19 @@ def response(body, status=200):
     return reply
 
 
+def groq_reply(message):
+    return response({"choices": [{"message": message}]})
+
+
 def tool_reply(fields):
-    return response({"message": {"tool_calls": [
-        {"function": {"name": TOOL_NAME, "arguments": fields}}
-    ]}})
+    return groq_reply({"tool_calls": [
+        {"function": {"name": TOOL_NAME, "arguments": json.dumps(fields)}}
+    ]})
 
 
 class ScheduleTests(unittest.TestCase):
     def test_clarify_then_confirm_from_real_api_contracts(self):
-        config = Settings(maps_key="unit-test-key", calendar_id="test-calendar")
+        config = Settings(maps_key="unit-test-key", calendar_id="test-calendar", groq_api_key="test-model-key")
         app = create_workflow(config, clock=lambda: NOW)
         initial = {key: value for key, value in DRAFT.items() if key not in ("origin", "destination")}
         route = response({"routes": [{"duration": "2100s", "legs": [{"steps": [
@@ -129,15 +133,15 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(session.post.call_args_list[2].kwargs["json"]["id"], event["id"])
         self.assertTrue(session.get.call_args.args[0].endswith(event["id"]))
 
-    def test_ollama_timeout_does_not_offer_save(self):
-        app = create_workflow(Settings(), clock=lambda: NOW)
+    def test_groq_timeout_does_not_offer_save(self):
+        app = create_workflow(Settings(groq_api_key="test-model-key"), clock=lambda: NOW)
         with patch("requests.post", side_effect=Timeout()):
             state = app.invoke({"action": "message", "text": "일정"})
         self.assertIn("응답 시간이", state["reply"])
-        self.assertIsNone(state["plan"])
+        self.assertIsNone(state.get("plan"))
 
-    def test_ollama_timeout_still_keeps_a_clear_appointment_answer(self):
-        app = create_workflow(Settings(), clock=lambda: NOW)
+    def test_groq_timeout_still_keeps_a_clear_appointment_answer(self):
+        app = create_workflow(Settings(groq_api_key="test-model-key"), clock=lambda: NOW)
         trip = Draft(title="서울행", basis="travel", destination="서울", movement_only=True)
         with patch("requests.post", side_effect=Timeout()) as post:
             state = app.invoke({"action": "message", "text": "도착으로 1시까지", "draft": trip, "pending": "basis"})
@@ -148,10 +152,10 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(state["pending"], "arrival_period")
 
     def test_friday_trip_keeps_partial_draft_and_accepts_spoken_correction(self):
-        app = create_workflow(Settings(), clock=lambda: NOW)
+        app = create_workflow(Settings(groq_api_key="test-model-key"), clock=lambda: NOW)
         with patch("requests.post", side_effect=[
             tool_reply({"title": "본가 이동", "date": "2026-11-27", "start": "06:00", "basis": "event"}),
-            response({"message": {"content": "언제 출발하나요?"}}),
+            groq_reply({"content": "언제 출발하나요?"}),
             tool_reply({"intent": "answer", "basis": "departure", "start": "18:00"}),
         ]) as call:
             state = app.invoke({"action": "message", "text": "나 금요일에 본가내려가"})
@@ -174,7 +178,7 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(call.call_count, 3)
 
     def test_task_proposal_and_edit_before_dates_or_lookup(self):
-        app = create_workflow(Settings(), clock=lambda: NOW)
+        app = create_workflow(Settings(groq_api_key="test-model-key"), clock=lambda: NOW)
         with patch("requests.post", side_effect=[
             tool_reply({"title": "팀플 준비", "tasks": [{"title": "자료 조사", "minutes": 30},
                                                       {"title": "슬라이드", "minutes": 30}]}),
@@ -204,7 +208,7 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(plan.entries[0].end.time(), time(14, 30))
 
     def test_hallucinated_places_and_manual_duration_never_reach_provider(self):
-        app = create_workflow(Settings(), clock=lambda: NOW)
+        app = create_workflow(Settings(groq_api_key="test-model-key"), clock=lambda: NOW)
         with patch("requests.post", return_value=tool_reply({**DRAFT, "manual_minutes": 45})) as call:
             state = app.invoke({"action": "message", "text": "내일 14:00~15:00 팀 발표, 대중교통으로 가"})
         self.assertEqual(call.call_count, 1)
@@ -214,7 +218,7 @@ class ScheduleTests(unittest.TestCase):
 
     def test_calendar_read_failure_allows_preview_but_blocks_registration(self):
         fields = {**DRAFT, "travel": "NONE", "tasks": []}
-        app = create_workflow(Settings(), clock=lambda: NOW)
+        app = create_workflow(Settings(groq_api_key="test-model-key"), clock=lambda: NOW)
         with patch("requests.post", return_value=tool_reply(fields)), patch.object(
             GoogleCalendar, "busy", side_effect=UserError("테스트 캘린더 인증 필요")
         ), patch.object(GoogleCalendar, "save") as save:
@@ -227,10 +231,10 @@ class ScheduleTests(unittest.TestCase):
         save.assert_not_called()
 
     def test_tool_free_conversation_and_text_tool_recovery(self):
-        app = create_workflow(Settings(), clock=lambda: NOW)
+        app = create_workflow(Settings(groq_api_key="test-model-key"), clock=lambda: NOW)
         with patch("requests.post", side_effect=[
-            response({"message": {"content": "안녕하세요!"}}),
-            response({"message": {"content": '<tool_call>{"name":"update_schedule_draft","arguments":{"title":"팀 발표"}}</tool_call>'}}),
+            groq_reply({"content": "안녕하세요!"}),
+            groq_reply({"content": '<tool_call>{"name":"update_schedule_draft","arguments":{"title":"팀 발표"}}</tool_call>'}),
         ]):
             state = app.invoke({"action": "message", "text": "안녕"})
             self.assertEqual(state["reply"], "안녕하세요!")
@@ -242,7 +246,7 @@ class ScheduleTests(unittest.TestCase):
         draft = Draft(**{**DRAFT, "travel": "NONE", "tasks": []})
         previous = make_plan(draft, None, [], NOW)
         now = draft.times()[0] - timedelta(minutes=5)
-        app = create_workflow(Settings(), clock=lambda: now)
+        app = create_workflow(Settings(groq_api_key="test-model-key"), clock=lambda: now)
         with patch.object(GoogleCalendar, "busy", return_value=[]), patch.object(
             GoogleCalendar, "save", return_value=[]
         ) as save:
@@ -259,7 +263,7 @@ class ScheduleTests(unittest.TestCase):
 
 class MuseumTripTests(unittest.TestCase):
     def setUp(self):
-        settings = Settings(maps_key="test-maps-key", calendar_id="test-calendar")
+        settings = Settings(maps_key="test-maps-key", calendar_id="test-calendar", groq_api_key="test-model-key")
         workflow = create_workflow(settings, clock=lambda: NOW)
 
         async def build_demo():
@@ -292,9 +296,9 @@ class MuseumTripTests(unittest.TestCase):
 
     def test_museum_turns_update_gradio_preview_and_text_confirmation_is_idempotent(self):
         route = response({"routes": [{"duration": "3600s"}]})
-        ollama = MagicMock(return_value=response({"message": {"content": "어떤 일정이나 할 일을 계획할까요?"}}))
+        groq = MagicMock(return_value=groq_reply({"content": "어떤 일정이나 할 일을 계획할까요?"}))
         maps = MagicMock(return_value=route)
-        with patch("requests.post", side_effect=lambda url, **params: (maps if url == ROUTES_API else ollama)(**params)):
+        with patch("requests.post", side_effect=lambda url, **params: (maps if url == ROUTES_API else groq)(**params)):
             _, details, enabled = self.say("나 국립중앙박물관 가려고")
             self.assertIn("**국립중앙박물관 방문**", details)
             self.assertEqual(self.state["draft"].destination, "국립중앙박물관")
@@ -317,7 +321,7 @@ class MuseumTripTests(unittest.TestCase):
             self.assertFalse(enabled)
 
             self.say("지금까지 무슨 계획이야?")
-            messages = ollama.call_args.kwargs["json"]["messages"]
+            messages = groq.call_args.kwargs["json"]["messages"]
             context = json.loads(messages[0]["content"].splitlines()[-1])
             self.assertEqual(context["초안"]["destination"], "국립중앙박물관")
             self.assertEqual(context["초안"]["arrival_target"], "13:00:00")
@@ -374,7 +378,7 @@ class MuseumTripTests(unittest.TestCase):
             self.assertEqual(self.calendar.post.call_count, 3)
 
     def test_failed_route_keeps_draft_and_waits_for_manual_duration_and_button(self):
-        with patch("sma.agent.read_ollama", return_value=(None, "", [], [])), \
+        with patch("sma.agent.read_groq", return_value=(None, "", [], [])), \
                 patch("requests.post", return_value=response({"routes": []})) as post:
             self.museum_arrival()
             rows, details, enabled = self.say("오산에서 대중교통으로 갈 거야")
@@ -405,8 +409,8 @@ class MuseumTripTests(unittest.TestCase):
             self.assertTrue(self.state["saved"])
             self.assertEqual(self.calendar.post.call_count, 3)
 
-    @patch("sma.agent.read_ollama", return_value=(None, "", [], []))
-    def test_departure_time_does_not_answer_arrival_period_and_mode_does_not_fill_origin(self, _ollama):
+    @patch("sma.agent.read_groq", return_value=(None, "", [], []))
+    def test_departure_time_does_not_answer_arrival_period_and_mode_does_not_fill_origin(self, _groq):
         self.say("나 국립중앙박물관 가려고")
         self.say("오전 9시에 출발할 수 있어. 내일 한 시까지 도착해야 해.")
         self.assertEqual(self.state["pending"], "arrival_period")

@@ -4,7 +4,7 @@ import unittest
 from datetime import date, datetime, time
 from unittest.mock import patch
 
-from sma.agent import SAMPLE_REQUEST, create_workflow, manual_duration, ollama_request
+from sma.agent import SAMPLE_REQUEST, create_workflow, manual_duration, groq_request
 from sma.config import Settings
 from sma.domain import KST, Route, UserError
 from sma.local_setup import normalize_places
@@ -16,7 +16,7 @@ class ConversationRegressionTests(unittest.TestCase):
     def setUp(self):
         self.workflow = create_workflow(Settings(), clock=lambda: NOW)
         self.state = {}
-        model = patch("sma.agent.read_ollama")
+        model = patch("sma.agent.read_groq")
         self.model = model.start()
         self.model.return_value = (None, "", [], [])
         self.addCleanup(model.stop)
@@ -39,11 +39,11 @@ class ConversationRegressionTests(unittest.TestCase):
         return self.say("대중교통")
 
     def test_direct_trip_reaches_manual_duration_and_preserves_grounded_fields(self):
-        self.model.return_value = (None, "", ["Ollama 응답"], [])
+        self.model.return_value = (None, "", ["Groq 응답"], [])
         trip = self.say("내일 국중박 가려고")
         self.assertEqual((trip.date, trip.basis, trip.destination), (date(2026, 12, 4), "travel", "국립중앙박물관"))
         self.assertEqual(self.state["pending"], "basis")
-        self.assertEqual(self.state["trace"][:2], ["Ollama 응답", "규칙으로 입력 보완"])
+        self.assertEqual(self.state["trace"][:2], ["Groq 응답", "규칙으로 입력 보완"])
         trip = self.say("한 시까지")
         self.assertIsNone(trip.arrival_target)
         self.assertEqual(self.state["pending"], "arrival_period")
@@ -60,7 +60,7 @@ class ConversationRegressionTests(unittest.TestCase):
         self.model.return_value = ({"intent": "new", "kind": "movement", "title": "서울행", "destination": "", "travel": ""}, "", [], [])
         trip = self.say("야 나 서울갈려고")
         self.assertEqual(self.state["pending"], "basis")
-        request = ollama_request({**self.state, "text": "도착으로 1시까지"}, trip, NOW, Settings())
+        request = groq_request({**self.state, "text": "도착으로 1시까지"}, trip, NOW)
         context = json.loads(request["messages"][0]["content"].splitlines()[-1])
         self.assertEqual(context["현재 대화 주제"], "서울행")
         self.assertEqual(context["시각 힌트"], {"확정 표기": [], "오전·오후 확인 필요": "1시"})

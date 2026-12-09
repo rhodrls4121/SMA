@@ -1,6 +1,6 @@
 # SMA 일정관리에이전트
 
-**배포 버전 0.5.0**
+**버전 0.5.2**
 
 ## 프로젝트 소개
 
@@ -8,7 +8,7 @@ SMA(Schedule Management Agent)는 이동, 과제, 약속처럼 여러 조건이 
 
 ## 설치 및 실행 방법
 
-Python 3.12와 [Ollama](https://ollama.com/download)를 설치하고 Ollama를 실행한다. ZIP으로 내려받았다면 압축을 푼 SMA 폴더에서 환경 설정부터 진행한다.
+Python 3.12와 인터넷 연결이 필요하다. 일정 대화에는 Groq API의 **GPT-OSS 20B**를 사용한다. ZIP으로 내려받았다면 압축을 푼 SMA 폴더에서 가상 환경 설정부터 진행한다.
 
 ### Windows PowerShell
 
@@ -17,8 +17,6 @@ git clone https://github.com/rhodrls4121/SMA.git
 cd SMA
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-if (-not (Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
-ollama pull qwen2.5:3b
 .\run-sma.cmd
 ```
 
@@ -30,15 +28,14 @@ cd SMA
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 [ -f .env ] || cp .env.example .env
-ollama pull qwen2.5:3b
 .venv/bin/python app.py
 ```
 
-기본 주소는 [http://127.0.0.1:7860/](http://127.0.0.1:7860/)이다. 기본 모델인 Ollama의 Qwen 2.5 3B는 로컬에서 실행한다. 지도와 캘린더를 연결하기 전에도 일정 대화, 수동 이동 시간 입력, `.ics` 내보내기를 사용할 수 있다. Ollama가 별도 주소에서 실행 중이라면 `SMA_OLLAMA_URL`을 설정한다.
+기본 주소는 [http://127.0.0.1:7860/](http://127.0.0.1:7860/)이다. Windows 앱에서 **GPT 연결 설정 → Groq API 키 → Groq 키 적용** 순서로 연결한 뒤 메시지를 보낸다. 앱에서 입력한 키는 실행 중 메모리에 보관된다. Linux와 호스팅에서는 실행 환경이나 비공개 `.env`에 `GROQ_API_KEY`를 설정한다. 지도와 캘린더를 연결하기 전에도 수동 이동 시간 입력과 `.ics` 내보내기를 사용할 수 있다.
 
 ### 로컬 앱에서 카카오 경로 사용하기
 
-Windows에서 앱의 **지도 API 키**를 펼치고 별도로 받은 **카카오 REST API 키**를 입력한 뒤 **지도 키 저장**을 누른다. 저장된 키는 해당 Windows 계정에 암호화된다. 카카오맵 대중교통과 카카오모빌리티 자동차에 같은 키를 사용한다.
+Windows에서 앱의 **지도 API 키**를 펼치고 별도로 받은 **카카오 REST API 키**를 입력한 뒤 **지도 키 적용**을 누른다. 카카오맵 대중교통과 카카오모빌리티 자동차에 같은 키를 사용한다. 앱을 종료하면 다음 실행 때 키를 다시 입력한다.
 
 Linux 로컬 실행에서는 `SMA_KAKAO_REST_API_KEY`를 실행 환경이나 개인 `.env`에 설정한다. 실제 인증 정보는 ZIP에 포함되지 않는다.
 
@@ -46,17 +43,18 @@ Linux 로컬 실행에서는 `SMA_KAKAO_REST_API_KEY`를 실행 환경이나 개
 
 ### Google Calendar 연결
 
-Windows 로컬 앱 상단의 **Google로 로그인**을 누른다. 브라우저에서 계정을 선택하고 Calendar 접근을 허용하면, 승인한 일정이 해당 계정의 기본 캘린더에 등록된다. 로그인 연결 정보는 해당 Windows 계정에 암호화된다.
+Windows 앱 상단의 **캘린더 연결 설정**을 펼친다. 별도로 받은 **Google OAuth 클라이언트 ID**와 **Google OAuth 클라이언트 비밀값**을 입력하고 **Google로 로그인**을 누른다. 브라우저에서 계정을 선택하고 Calendar 접근을 허용하면, 이후 승인한 일정이 해당 계정의 기본 캘린더에 등록된다. 입력값과 로그인 연결은 실행 중인 앱 메모리에 보관되므로 앱을 종료하면 다시 입력하고 로그인한다.
 
-로컬 실행의 운영자 설정은 `.env`의 `SMA_GOOGLE_CLIENT_ID`, `SMA_GOOGLE_CLIENT_SECRET`, `SMA_PUBLIC_ORIGIN=http://localhost:7870`을 사용한다. Google Cloud에 등록된 콜백 주소는 `http://localhost:7870/auth/google/callback`이다. 앱 화면은 7860에서 열리고 브라우저 로그인 중에 7870을 사용하므로, 같은 PC에서 호스팅 모드를 실행 중이면 종료하고 로그인한다.
+로컬 로그인에서는 Google Cloud에 등록한 콜백 주소 `http://localhost:7870/auth/google/callback`을 사용한다. 같은 콜백을 쓰는 PC는 기존 OAuth 클라이언트를 이용한다. 앱 화면과 OAuth 콜백 포트가 다르므로 같은 PC에서 7870 포트의 호스팅 모드를 실행 중이면 종료하고 로그인한다.
 
-**사용자별 Google 로그인 모드**
+**호스팅 실행의 사용자별 Google 로그인**
 
-Google Cloud에서 Calendar API를 켠 프로젝트의 **웹 애플리케이션 OAuth 클라이언트**를 사용한다. 다른 PC에서 동일한 주소로 서버를 직접 실행할 때는 기존 운영자 설정을 새 PC의 `.env`에 넣는다. 예시의 `your_...` 값은 발급받은 설정값으로 바꾼다.
+Google Cloud에서 Calendar API를 켠 프로젝트의 **웹 애플리케이션 OAuth 클라이언트**를 사용한다. 호스팅 운영자는 서버의 환경 변수 또는 비공개 `.env`에 발급받은 설정값을 넣는다.
 
 ```dotenv
 SMA_PUBLIC_ORIGIN=http://localhost:7870
 SMA_PORT=7870
+GROQ_API_KEY=your_groq_key
 SMA_MAPS_API_KEY=your_routes_key
 SMA_GOOGLE_CLIENT_ID=your_web_client_id
 SMA_GOOGLE_CLIENT_SECRET=your_web_client_secret
@@ -120,7 +118,7 @@ print(preview)
 | 기술 | 역할 |
 | --- | --- |
 | Python 3.12 · Gradio | 일정 대화, 초안, 시간표와 확정 화면 |
-| Ollama · Qwen 2.5 3B, 선택 구성 Groq · GPT-OSS 20B | 대화의 문맥을 해석하고 펑션콜링으로 변경 후보를 제안 |
+| Groq · GPT-OSS 20B | 대화의 문맥을 해석하고 펑션콜링으로 변경 후보를 제안 |
 | LangGraph · Pydantic | 문맥 해석, 입력 근거 검증, 추가 질문, 미리보기, 승인을 상태에 따라 분기 |
 | 카카오맵 · 카카오모빌리티 · Google Routes | 장소 및 이동 경로 조회 |
 | Google Calendar API | 기존 일정 확인과 승인된 계획 등록 |

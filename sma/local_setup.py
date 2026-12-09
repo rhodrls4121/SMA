@@ -1,14 +1,11 @@
 import ctypes
 from ctypes import wintypes
 from dataclasses import replace
-import json
 import os
-from pathlib import Path
 import re
 import sys
 from threading import Lock, Thread
-from urllib.parse import quote, urlencode, urlsplit
-from uuid import uuid4
+from urllib.parse import quote, urlencode
 
 from .domain import UserError
 from .hosted import HostedConfig
@@ -23,6 +20,10 @@ MUSEUM_ADDRESS = "서울특별시 용산구 서빙고로 137"
 MUSEUM_SOURCE = "https://www.museum.go.kr/MUSEUM/contents/M0106010000.do"
 MAP_KEY = re.compile(r"AIza[A-Za-z0-9_-]{30,64}\Z")
 KAKAO_KEY = re.compile(r"[A-Fa-f0-9]{32}\Z")
+GROQ_KEY = re.compile(r"gsk_[A-Za-z0-9_-]{20,200}\Z")
+GOOGLE_CLIENT_ID = re.compile(r"[A-Za-z0-9_-]{1,200}\.apps\.googleusercontent\.com\Z")
+GOOGLE_CLIENT_SECRET = re.compile(r"[A-Za-z0-9_-]{12,200}\Z")
+LOCAL_GOOGLE_ORIGIN = "http://localhost:7870"
 PLACE_QUESTION = re.compile(
     r"(?P<name>[가-힣A-Za-z0-9][^!?.？\n]{0,99}?)(?:의|은|는|이|가)?\s+"
     r"(?:어디(?:야|예요|인가요|에?\s*있(?:어(?:요)?|나요))?"
@@ -84,43 +85,21 @@ def map_result(value, provider="google"):
     return f"[{brand}에서 장소 보기]({url})"
 
 class LocalSetup:
-    def __init__(self, base, path=None):
+    def __init__(self, base):
         self.base = base
         self.enabled = sys.platform == "win32" and base.host in {"127.0.0.1", "localhost", "::1"} and not os.getenv("CODESPACES")
-        self.path = path or (Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "SMA" / "api-settings.dpapi")
         self.lock = Lock()
         self.values = {}
-        self.blocked = False
         self.busy = False
         self.revision = 0
         self.oauth_note = ""
-        if self.enabled:
-            try:
-                if self.path.is_file():
-                    self.values = json.loads(dpapi(self.path.read_bytes(), False))
-            except (ValueError, OSError, TypeError):
-                self.blocked = True
 
     def current(self):
-        with self.lock:
-            return replace(self.base, **self.values)
+        return self.snapshot()[0]
 
-    def _save(self, fields):
+    def snapshot(self):
         with self.lock:
-            if self.blocked:
-                raise OSError("protected settings unavailable")
-            value = {**self.values, **fields}
-            blob = dpapi(json.dumps(value).encode("utf-8"), True)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(f".{uuid4().hex}.tmp")
-            try:
-                with tmp.open("xb") as f:
-                    f.write(blob)
-                tmp.replace(self.path)
-            finally:
-                tmp.unlink(missing_ok=True)
-            self.values = value
-            self.revision += 1
+            return replace(self.base, **self.values), self.revision
 
     def map_status(self):
         config = self.current()
@@ -132,10 +111,7 @@ class LocalSetup:
             map_service = "Google Routes"
             maps = ("키 입력됨 · 실제 경로 조회 전" if config.maps_key else
                     f"미연결 · [시험용 Demo Key]({MAP_DEMO}) 또는 [일반 Routes 키 안내]({MAP_GUIDE}). 지도 링크는 키 없이 열려요.")
-        parts = [f"**{map_service}** · {maps}"]
-        if self.blocked:
-            parts.append("이 Windows 계정에서 암호화 설정을 읽지 못했어요.")
-        return "\n\n".join(parts)
+        return f"**{map_service}** · {maps}"
 
     def calendar_status(self):
         if self.oauth_note:
@@ -145,7 +121,7 @@ class LocalSetup:
             return "Google Calendar 기본 캘린더에 연결했어요."
         if config.calendar_id and config.calendar_id != "primary" and (config.token_json or config.token_path.is_file()):
             return "설정한 Google Calendar에 연결했어요."
-        return "Google Calendar 미연결"
+        return "Google Calendar 미연결 · 아래 캘린더 연결 설정에 OAuth 정보를 입력해 주세요."
 
     def save_key(self, key, req):
         if not self.enabled or not allowed_request(req, self.base.port):
@@ -155,25 +131,37 @@ class LocalSetup:
         pattern, name, label = (KAKAO_KEY, "kakao_rest_key", "카카오 REST API") if kakao else (MAP_KEY, "maps_key", "Google Routes API")
         if not pattern.fullmatch(key):
             return "", self.map_status(), f"{label} 키 형식을 확인해 주세요."
-        try:
-            self._save({name: key})
-        except OSError:
-            return "", self.map_status(), "Windows 암호화 저장에 실패했어요."
-        return "", self.map_status(), "키를 암호화해 저장했어요. 다음 경로 조회부터 적용돼요."
+        with self.lock:
+            self.values[name] = key
+            self.revision += 1
+        return "", self.map_status(), "다음 경로 조회부터 적용돼요. 앱 종료 후에는 키를 다시 입력해 주세요."
 
-    def start_oauth(self, req):
+    def gpt_status(self):
+        if self.current().groq_api_key:
+            return "Groq API 키가 설정됐어요. 메시지를 보내 GPT 연결을 확인해 주세요."
+        return "Groq API 키를 입력해 GPT-OSS 20B를 연결해 주세요."
+
+    def apply_groq_key(self, key, req):
+        if not self.enabled or not allowed_request(req, self.base.port):
+            return "", "이 PC의 로컬 주소에서만 GPT를 연결할 수 있어요."
+        key = (key or "").strip()
+        if not GROQ_KEY.fullmatch(key):
+            return "", "Groq API 키 형식을 확인해 주세요."
+        with self.lock:
+            if self.values.get("groq_api_key", self.base.groq_api_key) != key:
+                self.values["groq_api_key"] = key
+                self.revision += 1
+        return "", "Groq API 키를 적용했어요. 앱을 종료하면 화면에서 입력한 키는 지워져요."
+
+    def start_oauth(self, client_id, client_secret, req):
         if not self.enabled or not allowed_request(req, self.base.port):
             return "이 PC의 로컬 주소에서만 Google Calendar를 연결할 수 있어요."
-        try:
-            config = HostedConfig.from_env()
-            origin = urlsplit(config.origin)
-            if origin.scheme != "http" or origin.hostname not in {"localhost", "127.0.0.1"} or not origin.port or origin.port == self.base.port:
-                raise ValueError("invalid local callback address")
-        except ValueError:
-            return "로컬 Google 로그인 설정이 필요해요. 기존 Google OAuth 클라이언트와 콜백 주소를 확인해 주세요."
+        client_id = (client_id or "").strip()
+        client_secret = (client_secret or "").strip()
+        if not GOOGLE_CLIENT_ID.fullmatch(client_id) or not GOOGLE_CLIENT_SECRET.fullmatch(client_secret):
+            return "캘린더 연결 설정에 Google OAuth 클라이언트 ID와 비밀값을 정확히 입력해 주세요."
+        config = HostedConfig(LOCAL_GOOGLE_ORIGIN, client_id, client_secret)
         with self.lock:
-            if self.blocked:
-                return "이 Windows 계정에서 암호화 설정을 읽지 못했어요."
             if self.busy:
                 return self.oauth_note
             self.busy = True
@@ -183,9 +171,10 @@ class LocalSetup:
 
     def _authorize(self, config):
         note = "Google 캘린더 승인을 완료하지 못했어요. 다시 로그인해 주세요."
+        token_json = ""
         try:
             token = authorize_calendar(config)
-            self._save({"calendar_id": "primary", "token_json": token.to_json()})
+            token_json = token.to_json()
             note = "Google Calendar 기본 캘린더에 연결했어요."
         except UserError as error:
             note = str(error)
@@ -193,5 +182,8 @@ class LocalSetup:
             pass
         finally:
             with self.lock:
+                if token_json:
+                    self.values.update(calendar_id="primary", token_json=token_json)
+                    self.revision += 1
                 self.oauth_note = note
                 self.busy = False
